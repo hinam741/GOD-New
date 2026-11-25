@@ -96,28 +96,23 @@ class Learner(BaseLearner):
 
             # --- Level-1 Macro: decide the per-task split point k_t ---
             if self.split_strategy == "dynamic":
-                from utils.dynamic_split import profile_layer_shift, decide_split_k
-                fisher = profile_layer_shift(
-                    self._network, self.train_loader_warm, self._device,
-                    self._cur_task, self._known_classes,
-                    warmup_batches=self.args.get("warmup_batches", 10),
-                )
-                k_t, kinfo = decide_split_k(
-                    fisher,
-                    K_coarse=self.args.get("K_coarse", self.args.get("free", 9)),
-                    K_floor=self.args.get("K_floor", 6),
-                    k_min=self.args.get("split_k_min", self.args.get("K_floor", 6)),
-                    tau=self.args.get("shift_tau", 1.15),
-                    gamma=self.args.get("shift_gamma", 6.0),
-                    efficiency_lambda=self.args.get("efficiency_lambda", 0.0),
-                )
+                # E19: profile_ref = "current" (earlier behaviour: newest LoRA + its gates) or "shared"
+                # (fixed reference model = LoRA 0 on every block, no gates -> score depends only on the data).
+                ref = str(self.args.get("profile_ref", "current"))
+                fisher, k_t, kinfo = self._profile_split(ref)
                 logging.info(
-                    "[DynamicSplit] task {}: k_t={} info={} fisher={}".format(
+                    "[DynamicSplit] task {}: k_t={} info={} fisher={} ref={}".format(
                         self._cur_task, k_t, kinfo,
-                        ["{:.2e}".format(v) for v in fisher])
+                        ["{:.2e}".format(v) for v in fisher], ref)
                 )
+                if self.args.get("profile_log", False):
+                    self._log_profile_cmp(k_t)
             else:
                 k_t = self.args["free"]
+                # E19: optional probe on a static run (k_t is NOT changed). Note: the probe draws batches
+                # from the warm-up loader, so the random stream (and numbers) can differ slightly from a run without it.
+                if self.args.get("profile_log", False):
+                    self._log_profile_cmp(k_t)
 
             for param in self._network.parameters():
                 param.requires_grad = False
@@ -146,8 +141,56 @@ class Learner(BaseLearner):
                 self._log_gates(k_t)
             if self.args.get("lora_init_shared", False) or self.args.get("ema_shallow_frozen", False):
                 self._log_f12(k_t)
+            if self.args.get("ema_gate_mix", False) and self.args.get("use_gating", False):
+                self._log_ema_gate()
             result3 = self._compute_accuracy_EMA_Task(self._network, test_loader,Top=3)
             self.all_ema3.append(result3['top1_accuracy'])
+
+    def _profile_split(self, ref):
+        """Run the warm-up profiler with reference `ref` and map it to (fisher, k_t, info)."""
+        from utils.dynamic_split import profile_layer_shift, decide_split_k
+        fisher = profile_layer_shift(
+            self._network, self.train_loader_warm, self._device,
+            self._cur_task, self._known_classes,
+            warmup_batches=self.args.get("warmup_batches", 10),
+            reference=ref,
+        )
+        tau_key = "shift_tau_shared" if ref == "shared" else "shift_tau"
+        k_t, kinfo = decide_split_k(
+            fisher,
+            K_coarse=self.args.get("K_coarse", self.args.get("free", 9)),
+            K_floor=self.args.get("K_floor", 6),
+            k_min=self.args.get("split_k_min", self.args.get("K_floor", 6)),
+            tau=self.args.get(tau_key, self.args.get("shift_tau", 1.15)),
+            gamma=self.args.get("shift_gamma", 6.0),
+            efficiency_lambda=self.args.get("efficiency_lambda", 0.0),
+        )
+        return fisher, k_t, kinfo
+
+    def _log_profile_cmp(self, k_used):
+        """E19: log the shallow-shift score of BOTH references for this task (k_t used is not changed).
+        One line: [PROFILE] task t | k_used | shared: score, k | current: score, k. Errors are caught."""
+        try:
+            parts = []
+            for ref in ("shared", "current"):
+                _, k_r, info_r = self._profile_split(ref)
+                parts.append("{}: shift={:.3f} k={}".format(ref, float(info_r.get("shallow_shift", 0.0)), k_r))
+            logging.info("[PROFILE] task {} | k_used={} | {}".format(self._cur_task, int(k_used), " | ".join(parts)))
+        except Exception as e:
+            logging.info("[PROFILE] task {} | log failed: {}".format(self._cur_task, e))
+
+    def _log_ema_gate(self):
+        """F4: log the mean gate alpha_bar (weight of LoRA 0) used by the coarse pass on each block."""
+        try:
+            bb = self._network.module.backbone if hasattr(self._network, "module") else self._network.backbone
+            if not getattr(bb, "ema_gate_mix", False):
+                return
+            first = bb.K_coarse if bb.dynamic_split else bb.select
+            w = bb.ema_gate_weights(first_block=first)
+            al = ["-" if g is None else round(float(g[0]), 3) for g in w]
+            logging.info("[EMAGATE] task {} | from block {} | alpha_bar={}".format(self._cur_task, first, al))
+        except Exception as e:
+            logging.info("[EMAGATE] task {} | log failed: {}".format(self._cur_task, e))
 
     def _log_f12(self, k_t):
         """F1 / F2 check: after training task t, the LoRA of t on blocks < k_t and the EMA adapter on the

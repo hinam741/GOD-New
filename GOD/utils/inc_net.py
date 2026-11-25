@@ -103,6 +103,7 @@ class IncrementalNet_ETF_mutli_lora(BaseNet):
             gate_scope=str(args.get("gate_scope", "global")),
             lora_init_shared=bool(args.get("lora_init_shared", False)),
             ema_shallow_frozen=bool(args.get("ema_shallow_frozen", False)),
+            ema_gate_mix=bool(args.get("ema_gate_mix", False)),
         )
 
     def update_fc(self, nb_classes, Hiddensize, increment):

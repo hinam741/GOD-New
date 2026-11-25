@@ -136,6 +136,17 @@ class LinearList(nn.Linear, LoRALayer):
             lora_A = self.lora_emaA
             lora_B = self.lora_emaB
             scaling = self.task_scaling_EMA
+            # F4 (ema_gate_mix): on a gated block the coarse (EMA) path mixes like training,
+            # alpha_bar * Shared_LoRA(x) + beta_bar * EMA_LoRA(x), with the gates averaged over tasks.
+            if gate is not None and 0 <= shared_id < len(self.lora_As):
+                alpha, beta = gate
+                d = self.lora_dropout(x)
+                shared_out = (d @ self.lora_As[shared_id].transpose(0, 1) @ self.lora_Bs[shared_id].transpose(0, 1)) \
+                    * self.task_scalings[shared_id]
+                ema_out = (d @ lora_A.transpose(0, 1) @ lora_B.transpose(0, 1)) * scaling
+                lora_output = alpha * shared_out + beta * ema_out
+                result += lora_output
+                return {'result': result, 'loraValue': lora_output}
             lora_output += self.lora_dropout(x) @ lora_A.transpose(0, 1) @ lora_B.transpose(0, 1)
             lora_output = lora_output * scaling
             result += lora_output
@@ -378,6 +389,10 @@ class VisionTransformer(nn.Module):
         # With both on, the shared trunk (blocks 0..K_coarse-1) seen by the coarse / refined caches is exactly LoRA 0.
         self.lora_init_shared = False
         self.ema_shallow_frozen = False
+        # F4 (off by default): with gating on, the coarse (EMA) pass applies on every gated block above the
+        # coarse cache the mean gate of the tasks learned so far (alpha_bar * LoRA 0 + beta_bar * EMA),
+        # instead of the EMA adapter alone. Caches (SL_x, _SL_floor) and hence Refined are unchanged.
+        self.ema_gate_mix = False
         self.select_per_task = {}      # task_id -> split point k_t
         self._SL_floor = None          # cache of feature at depth K_floor (EMA pass)
         self.patch_embed = embed_layer(
@@ -443,7 +458,8 @@ class VisionTransformer(nn.Module):
 
     def configure_split(self, dynamic=False, K_coarse=9, K_floor=6,
                         use_gating=False, gate_beta_min=0.0, gate_min_block=0,
-                        gate_scope="global", lora_init_shared=False, ema_shallow_frozen=False):
+                        gate_scope="global", lora_init_shared=False, ema_shallow_frozen=False,
+                        ema_gate_mix=False):
         """Set up dynamic layer-splitting. Call right after model creation.
 
         With dynamic=False the model behaves exactly like the static paper.
@@ -460,6 +476,8 @@ class VisionTransformer(nn.Module):
         # F1 / F2 only make sense with a dynamic split; with a static split they are ignored.
         self.lora_init_shared = bool(dynamic and lora_init_shared)
         self.ema_shallow_frozen = bool(dynamic and ema_shallow_frozen)
+        # F4 needs gates; it works with a static or a dynamic split.
+        self.ema_gate_mix = bool(use_gating and ema_gate_mix)
         self.select = int(K_coarse)
 
     def get_task_k(self, task_id):
@@ -519,6 +537,23 @@ class VisionTransformer(nn.Module):
                 a, b = g.weights()
                 out.append((float(a), float(b), bool(self.use_gating and idx >= self.gate_start(task_id))))
         return out
+    def ema_gate_weights(self, first_block=0):
+        """F4: per block, the gate (alpha_bar, beta_bar) averaged over the tasks 1..T learned so far,
+        counting a task only on the blocks where its gate is applied (idx >= gate_start(task)).
+        Blocks below `first_block` or with no applied gate get None. alpha = weight of LoRA 0."""
+        out = [None] * len(self.blocks)
+        n = len(self.per_task_gates)
+        if not self.use_gating or n < 2:
+            return out
+        with torch.no_grad():
+            for idx in range(max(0, int(first_block)), len(self.blocks)):
+                alphas = [self.per_task_gates[t][idx].weights()[0] for t in range(1, n)
+                          if idx >= self.gate_start(t)]
+                if alphas:
+                    a = torch.stack([v.detach() for v in alphas]).mean()
+                    out[idx] = (a, 1.0 - a)
+        return out
+
     def startEMA(self):
         for block in self.blocks:
             block.startEMA()
@@ -581,12 +616,16 @@ class VisionTransformer(nn.Module):
         # Per-task gate selection (micro gating) only on the single-id train path.
         gate_task = lora_ids[0] if (len(lora_ids) == 1) else None
         g_start = self.gate_start(gate_task) if gate_task is not None else 0
+        # F4: mean gates for the coarse (EMA) pass, only above the coarse cache so SL_x / _SL_floor stay as before.
+        ema_g = self.ema_gate_weights(first_block=cache_coarse) if (ifEMA and self.ema_gate_mix) else None
         for idx, blk in enumerate(self.blocks):
             g = None
             if self.use_gating and not ifEMA and gate_task is not None \
                     and idx >= g_start \
                     and 0 <= gate_task < len(self.per_task_gates):
                 g = self.per_task_gates[gate_task][idx].weights()
+            elif ema_g is not None:
+                g = ema_g[idx]
             x = blk(x,lora_ids,ifEMA, gate=g)
             if ifEMA and idx == cache_coarse - 1:
                 SL_x = x
