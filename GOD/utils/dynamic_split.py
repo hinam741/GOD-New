@@ -82,8 +82,18 @@ def profile_layer_shift(
     known_classes,
     warmup_batches=10,
     use_arcface=True,
+    reference="current",
 ):
     """Measure a normalized per-block domain-shift signal on the new task.
+
+    reference (E19):
+      "current" (default, earlier behaviour): forward through the new task's LoRA (+ its gates) and read
+          the gradients of that newest adapter. The adapter is a copy of the previous task's LoRA, so the
+          score depends on the training path (which blocks earlier tasks trained, gates, ...).
+      "shared": forward through LoRA 0 on every block, without gates, and read the gradients of LoRA 0.
+          LoRA 0 is fixed after task 0, so the reference model is the same for every task and the score
+          depends only on the data of the new task (and the freshly initialised head).
+          Nothing is updated: requires_grad of LoRA 0 is switched on for the probe and restored after.
 
     Unlike the earlier proxy (mean squared feature norm), this uses the REAL
     GOD objective (ETF cross-entropy, optionally + ArcFace) so that the
@@ -100,10 +110,23 @@ def profile_layer_shift(
     backbone = network.backbone
     was_training = backbone.training
     backbone.train()
+    if reference not in ("current", "shared"):
+        raise ValueError("reference must be 'current' or 'shared', got {!r}".format(reference))
+    shared = reference == "shared"
+    lora_idx = 0 if shared else -1
 
     n_blocks = len(backbone.blocks)
     acc = [0.0] * n_blocks
     counts = [0] * n_blocks
+    saved_flags = []
+    if shared:
+        for blk in backbone.blocks:
+            for proj in (blk.attn.q_proj, blk.attn.k_proj, blk.attn.v_proj):
+                if len(proj.lora_As) == 0:
+                    continue
+                for mat in (proj.lora_As[0], proj.lora_Bs[0]):
+                    saved_flags.append((mat, mat.requires_grad))
+                    mat.requires_grad_(True)
 
     for batch_idx, (_, inputs, targets) in enumerate(warm_loader):
         if batch_idx >= warmup_batches:
@@ -114,8 +137,13 @@ def profile_layer_shift(
         fake_targets = targets - known_classes if cur_task > 0 else targets
 
         network.zero_grad(set_to_none=True)
-        # forward through the full network on the current task head
-        outputs = network(inputs, cur_task, Train=True)
+        if shared:
+            # reference model: LoRA 0 on every block (no gates: lora id 0 is the shared id), new task head
+            feature, _ = backbone(inputs, [0])
+            outputs = {"logits": network.fc(feature, cur_task), "feature": feature}
+        else:
+            # forward through the full network on the current task head
+            outputs = network(inputs, cur_task, Train=True)
         logits = outputs["logits"]
         loss = F.cross_entropy(logits, fake_targets)
         if use_arcface and "feature" in outputs:
@@ -131,7 +159,7 @@ def profile_layer_shift(
             for proj in (blk.attn.q_proj, blk.attn.k_proj, blk.attn.v_proj):
                 if len(proj.lora_As) == 0:
                     continue
-                for mat in (proj.lora_As[-1], proj.lora_Bs[-1]):
+                for mat in (proj.lora_As[lora_idx], proj.lora_Bs[lora_idx]):
                     if mat.grad is not None:
                         gsum += mat.grad.detach().pow(2).mean().item()  # Fisher ~ E[g^2]
                         gcnt += 1
@@ -140,6 +168,8 @@ def profile_layer_shift(
                 counts[li] += 1
 
     network.zero_grad(set_to_none=True)
+    for mat, flag in saved_flags:
+        mat.requires_grad_(flag)
     if not was_training:
         backbone.eval()
     return [a / max(c, 1) for a, c in zip(acc, counts)]
