@@ -393,6 +393,9 @@ class VisionTransformer(nn.Module):
         # coarse cache the mean gate of the tasks learned so far (alpha_bar * LoRA 0 + beta_bar * EMA),
         # instead of the EMA adapter alone. Caches (SL_x, _SL_floor) and hence Refined are unchanged.
         self.ema_gate_mix = False
+        # F3 (dynamic split only, off by default): Refined re-encodes EVERY task (also k_t >= K_coarse) from the
+        # floor cache and runs blocks K_floor..depth-1 exactly as in training (that task's LoRA and gates).
+        self.refined_from_floor = False
         self.select_per_task = {}      # task_id -> split point k_t
         self._SL_floor = None          # cache of feature at depth K_floor (EMA pass)
         self.patch_embed = embed_layer(
@@ -459,7 +462,7 @@ class VisionTransformer(nn.Module):
     def configure_split(self, dynamic=False, K_coarse=9, K_floor=6,
                         use_gating=False, gate_beta_min=0.0, gate_min_block=0,
                         gate_scope="global", lora_init_shared=False, ema_shallow_frozen=False,
-                        ema_gate_mix=False):
+                        ema_gate_mix=False, refined_from_floor=False):
         """Set up dynamic layer-splitting. Call right after model creation.
 
         With dynamic=False the model behaves exactly like the static paper.
@@ -478,6 +481,7 @@ class VisionTransformer(nn.Module):
         self.ema_shallow_frozen = bool(dynamic and ema_shallow_frozen)
         # F4 needs gates; it works with a static or a dynamic split.
         self.ema_gate_mix = bool(use_gating and ema_gate_mix)
+        self.refined_from_floor = bool(dynamic and refined_from_floor)
         self.select = int(K_coarse)
 
     def get_task_k(self, task_id):
@@ -690,6 +694,14 @@ class VisionTransformer(nn.Module):
         Shifted task (k_t < K_coarse): re-encode from the floor cache, running
             shared blocks [K_floor:k_t] (LoRA id 0) then task blocks [k_t:].
         """
+        if self.dynamic_split and self.refined_from_floor and x_floor is not None:
+            # F3: no task trains blocks < K_floor (k_t >= K_floor), so every task's LoRA and the EMA adapter equal
+            # LoRA 0 there and x_floor matches the training path of every task. From K_floor on, run the task's own
+            # path: its LoRA (== LoRA 0 below k_t when lora_init_shared is on) and its gates.
+            x = x_floor
+            for idx in range(self.K_floor, len(self.blocks)):
+                x = self.blocks[idx](x, [task_id], gate=self._task_gate(task_id, idx))
+            return self._finalize(x)
         if (not self.dynamic_split) or k_t >= self.K_coarse or x_floor is None:
             x = x_coarse
             for idx in range(self.K_coarse, len(self.blocks)):
