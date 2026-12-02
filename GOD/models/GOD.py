@@ -26,6 +26,10 @@ class Learner(BaseLearner):
         self._means = None
         self._old_network =None
         self.all_ema3 = []
+        # E21-gap (fix_baseline.md mục 8): mode "A" (k = e21_k_low + gates + F4) or "B" (k = e21_k_high, no gates),
+        # decided once at task 1 from a held-out generalization-gap probe.
+        self._e21_mode = None
+        self._e21_k = None
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -107,6 +111,12 @@ class Learner(BaseLearner):
                 )
                 if self.args.get("profile_log", False):
                     self._log_profile_cmp(k_t)
+            elif self.split_strategy == "e21_gap":
+                # E21-gap: decide the mode once (task 1), then reuse it; static split from here on.
+                if self._e21_mode is None:
+                    self._e21_decide()
+                k_t = self._e21_k
+                self._e21_apply()
             else:
                 k_t = self.args["free"]
                 # E19: optional probe on a static run (k_t is NOT changed). Note: the probe draws batches
@@ -123,8 +133,10 @@ class Learner(BaseLearner):
             # trainable; it was created before the freeze-all above.
             for param in self._network.fc.mapping_layer[-1].parameters():
                 param.requires_grad = True
-            # Per-task gates for this task are trainable when micro-gating is on.
-            if self.args.get("use_gating", False) and len(self._network.backbone.per_task_gates) > 0:
+            # Per-task gates for this task are trainable when micro-gating is on. The backbone flag equals
+            # args["use_gating"] (set in configure_split) unless E21 switched gates off for mode B.
+            use_gate_now = bool(getattr(self._bb(), "use_gating", False))
+            if use_gate_now and len(self._network.backbone.per_task_gates) > 0:
                 for param in self._network.backbone.per_task_gates[-1].parameters():
                     param.requires_grad = True
             self._network.to(self._device)
@@ -137,14 +149,182 @@ class Learner(BaseLearner):
             scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.args['init_epoch'],
                                                              eta_min=self.args['min_lr'])
             self._update_representation(train_loader, test_loader, optimizer, scheduler)
-            if self.args.get("use_gating", False):
+            if use_gate_now:
                 self._log_gates(k_t)
             if self.args.get("lora_init_shared", False) or self.args.get("ema_shallow_frozen", False):
                 self._log_f12(k_t)
-            if self.args.get("ema_gate_mix", False) and self.args.get("use_gating", False):
+            if self.args.get("ema_gate_mix", False) and use_gate_now:
                 self._log_ema_gate()
             result3 = self._compute_accuracy_EMA_Task(self._network, test_loader,Top=3)
             self.all_ema3.append(result3['top1_accuracy'])
+
+    # ------------------------------------------------------------------
+    # E21-gap (direction 3, fix_baseline.md section 8)
+    # ------------------------------------------------------------------
+    def _bb(self):
+        """Backbone, unwrapping DataParallel."""
+        return self._network.module.backbone if hasattr(self._network, "module") else self._network.backbone
+
+    def _e21_apply(self):
+        """Set gates / F4 for the chosen mode: A = gates + F4 (as in the config), B = no gates (Reproduce)."""
+        on = (self._e21_mode == "A")
+        bb = self._bb()
+        bb.use_gating = bool(on and self.args.get("use_gating", False))
+        bb.ema_gate_mix = bool(bb.use_gating and self.args.get("ema_gate_mix", False))
+
+    def _e21_decide(self):
+        """Run the held-out gap probe (unless forced) and fix the mode for the whole sequence."""
+        force = self.args.get("e21_force", None)
+        if force is not None:
+            force = str(force).upper()
+            if force not in ("A", "B"):
+                raise ValueError("e21_force must be None, 'A' or 'B', got {!r}".format(force))
+        gap = None
+        tau = self.args.get("gap_tau", None)
+        if force is None or self.args.get("e21_probe_always", False):
+            gap, info = self._probe_gap()
+            logging.info(
+                "[GAP] task {} | n_train={} n_hold={} | epochs={} | acc_train={:.2f} acc_hold={:.2f} | "
+                "gap={:.2f} | tau={}".format(
+                    self._cur_task, info["n_train"], info["n_hold"], info["epochs"],
+                    info["acc_train"], info["acc_hold"], gap, tau))
+            if self.args.get("e21_stop_after_probe", False):
+                logging.info("[E21] stop after probe (e21_stop_after_probe = True)")
+                raise SystemExit(0)
+        if force is not None:
+            mode = force
+        else:
+            if tau is None:
+                raise ValueError("E21-gap needs gap_tau (or e21_force)")
+            mode = "B" if gap > float(tau) else "A"
+        self._e21_mode = mode
+        self._e21_k = int(self.args.get("e21_k_low", 7) if mode == "A" else self.args.get("e21_k_high", 9))
+        logging.info("[E21] task {} | mode={} | k={} | gating={} | gap={} | tau={} | forced={}".format(
+            self._cur_task, mode, self._e21_k, bool(mode == "A" and self.args.get("use_gating", False)),
+            "-" if gap is None else "{:.2f}".format(gap), tau, force))
+
+    def _heldout_split(self, labels):
+        """Train / held-out indices, stratified by class, with a private RNG (np.random is not touched)."""
+        rs = np.random.RandomState(int(self.args["seed"]) + 1000 + int(self._cur_task))
+        frac = float(self.args.get("probe_holdout", 0.2))
+        tr, ho = [], []
+        labels = np.asarray(labels)
+        for c in np.unique(labels):
+            idx = np.where(labels == c)[0]
+            rs.shuffle(idx)
+            n_ho = max(1, int(round(frac * len(idx))))
+            if n_ho >= len(idx):          # keep at least one training image per class
+                n_ho = len(idx) - 1
+            ho.extend(idx[:n_ho].tolist())
+            tr.extend(idx[n_ho:].tolist())
+        return np.array(sorted(tr), dtype=np.int64), np.array(sorted(ho), dtype=np.int64)
+
+    def _snapshot(self):
+        """Everything the probe may change: parameters / buffers, requires_grad, gate flags, RNG, train mode."""
+        import random
+        net = self._network
+        bb = self._bb()
+        return {
+            "state": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()},
+            "grad": [p.requires_grad for p in net.parameters()],
+            "use_gating": bb.use_gating,
+            "ema_gate_mix": bb.ema_gate_mix,
+            "rng": (torch.get_rng_state(),
+                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                    np.random.get_state(), random.getstate()),
+            "training": net.training,
+        }
+
+    def _restore(self, snap):
+        import random
+        net = self._network
+        net.load_state_dict(snap["state"])
+        for p, g in zip(net.parameters(), snap["grad"]):
+            p.requires_grad = g
+            p.grad = None                      # drop gradients left by the probe
+        bb = self._bb()
+        bb.use_gating = snap["use_gating"]
+        bb.ema_gate_mix = snap["ema_gate_mix"]
+        t, c, n, r = snap["rng"]
+        torch.set_rng_state(t)
+        if c is not None:
+            torch.cuda.set_rng_state_all(c)
+        np.random.set_state(n)
+        random.setstate(r)
+        net.train(snap["training"])
+
+    def _probe_gap(self):
+        """Short training of the current task in mode-B configuration (k = e21_k_high, no gates) on part of
+        its train data; accuracy of the current task head (local labels) on that part and on the held-out
+        part. Everything is restored afterwards. Returns (gap, info)."""
+        from torch.utils.data import Subset
+        snap = self._snapshot()
+        try:
+            cls = np.arange(self._known_classes, self._total_classes)
+            ds_tr = self.data_manager.get_dataset(cls, source="train", mode="train")
+            ds_ev = self.data_manager.get_dataset(cls, source="train", mode="test")
+            tr_idx, ho_idx = self._heldout_split(ds_tr.labels)
+            bs = self.args["batch_size"]
+            g = torch.Generator()
+            g.manual_seed(int(self.args["seed"]) + 2000 + int(self._cur_task))
+            ld_tr = DataLoader(Subset(ds_tr, tr_idx), batch_size=bs, shuffle=True,
+                               num_workers=num_workers, generator=g)
+            ld_tr_ev = DataLoader(Subset(ds_ev, tr_idx), batch_size=bs, shuffle=False, num_workers=num_workers)
+            ld_ho = DataLoader(Subset(ds_ev, ho_idx), batch_size=bs, shuffle=False, num_workers=num_workers)
+
+            net = self._network
+            bb = self._bb()
+            bb.use_gating = False                  # mode-B configuration
+            bb.ema_gate_mix = False
+            k_hi = int(self.args.get("e21_k_high", 9))
+            for p in net.parameters():
+                p.requires_grad = False
+            # Open the task LoRA on blocks [k_hi, depth) directly: bb.unfreeze_lora would also write
+            # k_history / select_per_task / select, which the probe must not change.
+            for blk in bb.blocks[k_hi:]:
+                blk.unfreeze_lora([self._cur_task])
+            for p in net.simple_fc.parameters():
+                p.requires_grad = True
+            for p in net.fc.mapping_layer[-1].parameters():
+                p.requires_grad = True
+            net.to(self._device)
+            optimizer = optim.SGD([p for p in net.parameters() if p.requires_grad], lr=self.args["lrate"],
+                                  momentum=0.9, weight_decay=self.args["weight_decay"])
+            scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.args["epochs"],
+                                                             eta_min=self.args["min_lr"])
+            n_ep = int(self.args.get("probe_epochs", 5))
+            for _ in range(n_ep):
+                net.train()
+                for _, inputs, targets in ld_tr:
+                    inputs = inputs.to(self._device)
+                    fake_targets = targets.to(self._device) - self._known_classes
+                    outputs = net(inputs, self._cur_task, Train=True)
+                    loss = F.cross_entropy(outputs["logits"], fake_targets) + F.cross_entropy(
+                        net.simple_fc(outputs["feature"], fake_targets)["logits"], fake_targets)
+                    optimizer.zero_grad()
+                    loss.backward()
+                    optimizer.step()
+                scheduler.step()                   # no backbone.EMA() in the probe
+            acc_tr = self._probe_acc(ld_tr_ev)
+            acc_ho = self._probe_acc(ld_ho)
+            info = {"n_train": int(len(tr_idx)), "n_hold": int(len(ho_idx)), "epochs": n_ep,
+                    "acc_train": acc_tr, "acc_hold": acc_ho}
+            return acc_tr - acc_ho, info
+        finally:
+            self._restore(snap)
+
+    def _probe_acc(self, loader):
+        net = self._network
+        net.eval()
+        correct, total = 0, 0
+        with torch.no_grad():
+            for _, inputs, targets in loader:
+                inputs = inputs.to(self._device)
+                fake_targets = targets.to(self._device) - self._known_classes
+                pred = net(inputs, self._cur_task, Train=True)["logits"].argmax(dim=1)
+                correct += int((pred == fake_targets).sum().item())
+                total += int(len(targets))
+        return 100.0 * correct / max(total, 1)
 
     def _profile_split(self, ref):
         """Run the warm-up profiler with reference `ref` and map it to (fisher, k_t, info)."""
