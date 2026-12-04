@@ -182,12 +182,24 @@ class Learner(BaseLearner):
         gap = None
         tau = self.args.get("gap_tau", None)
         if force is None or self.args.get("e21_probe_always", False):
-            gap, info = self._probe_gap()
-            logging.info(
-                "[GAP] task {} | n_train={} n_hold={} | epochs={} | acc_train={:.2f} acc_hold={:.2f} | "
-                "gap={:.2f} | tau={}".format(
-                    self._cur_task, info["n_train"], info["n_hold"], info["epochs"],
-                    info["acc_train"], info["acc_hold"], gap, tau))
+            # E21 v2 (fix_baseline.md 9.1): average the gap over probe_folds disjoint held-out folds.
+            # probe_folds = 1 is exactly v1 (fold 0 = the v1 held-out split, same log line).
+            n_folds = max(1, min(int(self.args.get("probe_folds", 1)), self._probe_nfold()))
+            gaps = []
+            for r in range(n_folds):
+                g_r, info = self._probe_gap(r)
+                gaps.append(g_r)
+                logging.info(
+                    "[GAP] task {} | n_train={} n_hold={} | epochs={} | acc_train={:.2f} acc_hold={:.2f} | "
+                    "gap={:.2f} | tau={}{}".format(
+                        self._cur_task, info["n_train"], info["n_hold"], info["epochs"],
+                        info["acc_train"], info["acc_hold"], g_r, tau,
+                        "" if n_folds == 1 else " | fold {}/{}".format(r, n_folds)))
+            gap = float(np.mean(gaps))
+            if n_folds > 1:
+                logging.info("[GAPAVG] task {} | folds={} | gap_mean={:.2f} | gap_std={:.2f} | gaps=[{}] | tau={}".format(
+                    self._cur_task, n_folds, gap, float(np.std(gaps)),
+                    ", ".join("{:.2f}".format(v) for v in gaps), tau))
             if self.args.get("e21_stop_after_probe", False):
                 logging.info("[E21] stop after probe (e21_stop_after_probe = True)")
                 raise SystemExit(0)
@@ -203,20 +215,38 @@ class Learner(BaseLearner):
             self._cur_task, mode, self._e21_k, bool(mode == "A" and self.args.get("use_gating", False)),
             "-" if gap is None else "{:.2f}".format(gap), tau, force))
 
-    def _heldout_split(self, labels):
-        """Train / held-out indices, stratified by class, with a private RNG (np.random is not touched)."""
+    def _probe_nfold(self):
+        """Number of folds the task-1 train data is partitioned into (default round(1 / probe_holdout) = 5)."""
+        frac = float(self.args.get("probe_holdout", 0.2))
+        return max(1, int(self.args.get("probe_nfold", int(round(1.0 / frac)) if frac > 0 else 5)))
+
+    def _heldout_split(self, labels, fold=0):
+        """Train / held-out indices for one fold, stratified by class, with a private RNG (np.random is not
+        touched). Per class the shuffled indices are cut into probe_nfold parts: part 0 has the v1 size
+        max(1, round(probe_holdout * n_c)) (so fold 0 == the v1 split), the rest is split evenly into parts
+        1 .. probe_nfold - 1. Every class keeps at least one training image."""
         rs = np.random.RandomState(int(self.args["seed"]) + 1000 + int(self._cur_task))
         frac = float(self.args.get("probe_holdout", 0.2))
+        n_fold = self._probe_nfold()
         tr, ho = [], []
         labels = np.asarray(labels)
         for c in np.unique(labels):
             idx = np.where(labels == c)[0]
             rs.shuffle(idx)
-            n_ho = max(1, int(round(frac * len(idx))))
-            if n_ho >= len(idx):          # keep at least one training image per class
-                n_ho = len(idx) - 1
-            ho.extend(idx[:n_ho].tolist())
-            tr.extend(idx[n_ho:].tolist())
+            n = len(idx)
+            n0 = max(1, int(round(frac * n)))
+            if n0 >= n:                   # keep at least one training image per class
+                n0 = n - 1
+            if fold == 0:
+                h = idx[:n0]
+            else:
+                parts = np.array_split(idx[n0:], max(1, n_fold - 1))
+                h = parts[fold - 1] if fold - 1 < len(parts) else idx[:0]
+                if len(h) == 0 and n >= 2:
+                    h = idx[-1:]          # too few images for this fold: hold out one, train on the rest
+            hs = set(h.tolist())
+            ho.extend(h.tolist())
+            tr.extend([i for i in idx.tolist() if i not in hs])
         return np.array(sorted(tr), dtype=np.int64), np.array(sorted(ho), dtype=np.int64)
 
     def _snapshot(self):
@@ -253,7 +283,7 @@ class Learner(BaseLearner):
         random.setstate(r)
         net.train(snap["training"])
 
-    def _probe_gap(self):
+    def _probe_gap(self, fold=0):
         """Short training of the current task in mode-B configuration (k = e21_k_high, no gates) on part of
         its train data; accuracy of the current task head (local labels) on that part and on the held-out
         part. Everything is restored afterwards. Returns (gap, info)."""
@@ -263,10 +293,10 @@ class Learner(BaseLearner):
             cls = np.arange(self._known_classes, self._total_classes)
             ds_tr = self.data_manager.get_dataset(cls, source="train", mode="train")
             ds_ev = self.data_manager.get_dataset(cls, source="train", mode="test")
-            tr_idx, ho_idx = self._heldout_split(ds_tr.labels)
+            tr_idx, ho_idx = self._heldout_split(ds_tr.labels, fold)
             bs = self.args["batch_size"]
             g = torch.Generator()
-            g.manual_seed(int(self.args["seed"]) + 2000 + int(self._cur_task))
+            g.manual_seed(int(self.args["seed"]) + 2000 + int(self._cur_task) + 7919 * int(fold))
             ld_tr = DataLoader(Subset(ds_tr, tr_idx), batch_size=bs, shuffle=True,
                                num_workers=num_workers, generator=g)
             ld_tr_ev = DataLoader(Subset(ds_ev, tr_idx), batch_size=bs, shuffle=False, num_workers=num_workers)
