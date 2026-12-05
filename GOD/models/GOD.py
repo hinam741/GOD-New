@@ -481,8 +481,33 @@ class Learner(BaseLearner):
             prog_bar.set_description(info)
             logging.info(info)
 
+    def _ema_alpha(self):
+        """H4-2 (fix_baseline.md 11): EMA momentum used for the current task.
+        'fixed'     -> args['alpha'] (original behaviour, same object, nothing logged).
+        'task_mean' -> new-task weight w = min(1, c / n), n = tasks seen incl. the current one,
+                       per-epoch alpha = min(args['alpha'], (1 - w) ** (1 / E)), E = args['epochs'].
+        """
+        a = self.args["alpha"]
+        sched = str(self.args.get("ema_schedule", "fixed"))
+        if sched == "fixed":
+            return a
+        if sched != "task_mean":
+            raise ValueError("unknown ema_schedule: {}".format(sched))
+        E = max(1, int(self.args["epochs"]))
+        n = int(self._cur_task) + 1
+        c = float(self.args.get("ema_task_c", 1.0))
+        w = min(1.0, c / n)
+        a_t = 0.0 if w >= 1.0 else (1.0 - w) ** (1.0 / E)
+        return min(float(a), a_t)
+
     def _update_representation(self, train_loader, test_loader, optimizer, scheduler):
 
+        ema_alpha = self._ema_alpha()
+        if str(self.args.get("ema_schedule", "fixed")) != "fixed":
+            E = max(1, int(self.args["epochs"]))
+            logging.info("[EMASCHED] task {} | schedule={} | n_tasks={} | c={} | alpha={:.5f} | w_new={:.3f}".format(
+                self._cur_task, self.args.get("ema_schedule"), int(self._cur_task) + 1,
+                float(self.args.get("ema_task_c", 1.0)), ema_alpha, 1.0 - ema_alpha ** E))
         prog_bar = tqdm(range(self.args["epochs"]))
         for _, epoch in enumerate(prog_bar):
             self._network.train()
@@ -510,7 +535,7 @@ class Learner(BaseLearner):
                 total += len(targets)
             scheduler.step()
             train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
-            self._network.backbone.EMA(self.args["alpha"])
+            self._network.backbone.EMA(ema_alpha)
             info = "Task {}, Epoch {}/{} => Loss {:.3f}, Train_accy {:.2f}".format(
                 self._cur_task,
                 epoch + 1,
