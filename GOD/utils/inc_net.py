@@ -105,6 +105,11 @@ class IncrementalNet_ETF_mutli_lora(BaseNet):
             ema_shallow_frozen=bool(args.get("ema_shallow_frozen", False)),
             ema_gate_mix=bool(args.get("ema_gate_mix", False)),
             refined_from_floor=bool(args.get("refined_from_floor", False)),
+            # Soft-k (stage 1): held-out gates only when gate_learn = "heldout"; otherwise no gate changes.
+            gate_ho_blocks=(list(args.get("gate_ho_blocks", [7, 8]))
+                            if str(args.get("gate_learn", "train")) == "heldout" else []),
+            gate_ho_beta_min=float(args.get("gate_ho_beta_min", 0.0)),
+            gate_ho_init_beta=float(args.get("gate_ho_init_beta", 0.5)),
         )
 
     def update_fc(self, nb_classes, Hiddensize, increment):

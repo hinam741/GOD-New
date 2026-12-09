@@ -30,6 +30,12 @@ class Learner(BaseLearner):
         # decided once at task 1 from a held-out generalization-gap probe.
         self._e21_mode = None
         self._e21_k = None
+        # Soft-k (stage 1): gate_learn = "train" (default, earlier behaviour) or "heldout" (gates on
+        # gate_ho_blocks learned on a held-out split of the task's data during the first gate_ho_epochs epochs).
+        self.gate_learn = str(args.get("gate_learn", "train"))
+        if self.gate_learn not in ("train", "heldout"):
+            raise ValueError("gate_learn must be 'train' or 'heldout', got {!r}".format(self.gate_learn))
+        self._softk = None
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -140,8 +146,20 @@ class Learner(BaseLearner):
                 for param in self._network.backbone.per_task_gates[-1].parameters():
                     param.requires_grad = True
             self._network.to(self._device)
+            # Soft-k: held-out gates get their own optimizer and are left out of the main SGD.
+            self._softk = None
+            main_params = self._network.parameters()
+            if self.gate_learn == "heldout":
+                if use_gate_now and len(self._bb().gate_ho_blocks) > 0:
+                    self._softk = self._softk_setup()
+                    ho_ids = {id(p) for p in self._softk["params"]}
+                    main_params = [p for p in self._network.parameters() if id(p) not in ho_ids]
+                else:
+                    logging.info("[SOFTK] task {} | gate_learn = heldout but no gate applies (use_gating={}, "
+                                 "gate_ho_blocks={}) -> plain training".format(
+                                     self._cur_task, use_gate_now, self._bb().gate_ho_blocks))
             optimizer = optim.SGD(
-                self._network.parameters(),
+                main_params,
                 lr=self.args["lrate"],
                 momentum=0.9,
                 weight_decay=self.args["weight_decay"],
@@ -149,6 +167,9 @@ class Learner(BaseLearner):
             scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.args['init_epoch'],
                                                              eta_min=self.args['min_lr'])
             self._update_representation(train_loader, test_loader, optimizer, scheduler)
+            if use_gate_now:
+                self._log_softk(self._softk)
+            self._softk = None
             if use_gate_now:
                 self._log_gates(k_t)
             if self.args.get("lora_init_shared", False) or self.args.get("ema_shallow_frozen", False):
@@ -220,13 +241,13 @@ class Learner(BaseLearner):
         frac = float(self.args.get("probe_holdout", 0.2))
         return max(1, int(self.args.get("probe_nfold", int(round(1.0 / frac)) if frac > 0 else 5)))
 
-    def _heldout_split(self, labels, fold=0):
+    def _heldout_split(self, labels, fold=0, frac=None):
         """Train / held-out indices for one fold, stratified by class, with a private RNG (np.random is not
         touched). Per class the shuffled indices are cut into probe_nfold parts: part 0 has the v1 size
         max(1, round(probe_holdout * n_c)) (so fold 0 == the v1 split), the rest is split evenly into parts
         1 .. probe_nfold - 1. Every class keeps at least one training image."""
         rs = np.random.RandomState(int(self.args["seed"]) + 1000 + int(self._cur_task))
-        frac = float(self.args.get("probe_holdout", 0.2))
+        frac = float(self.args.get("probe_holdout", 0.2)) if frac is None else float(frac)
         n_fold = self._probe_nfold()
         tr, ho = [], []
         labels = np.asarray(labels)
@@ -446,6 +467,110 @@ class Learner(BaseLearner):
         except Exception as e:
             logging.info("[GATE] task {} | log failed: {}".format(self._cur_task, e))
 
+    # ------------------------------------------------------------------
+    # Soft-k (stage 1): per-task gates on gate_ho_blocks learned on held-out data
+    # ------------------------------------------------------------------
+    def _softk_setup(self):
+        """Split the current task's train data into D_tr / D_ho (stratified, fold 0 of _heldout_split, private
+        RNG), build the loaders and the gate optimizer. Held-out images use test-time transforms."""
+        from torch.utils.data import Subset
+        bb = self._bb()
+        blocks = list(bb.gate_ho_blocks)
+        params = bb.gate_params(self._cur_task, blocks)
+        for p in params:
+            p.requires_grad = True
+        cls = np.arange(self._known_classes, self._total_classes)
+        ds_tr = self.data_manager.get_dataset(cls, source="train", mode="train")
+        ds_ev = self.data_manager.get_dataset(cls, source="train", mode="test")
+        frac = float(self.args.get("gate_ho_frac", self.args.get("probe_holdout", 0.2)))
+        tr_idx, ho_idx = self._heldout_split(ds_tr.labels, fold=0, frac=frac)
+        bs = self.args["batch_size"]
+        seed = int(self.args["seed"]) + 3000 + int(self._cur_task)
+        g_tr = torch.Generator()
+        g_tr.manual_seed(seed)
+        g_ho = torch.Generator()
+        g_ho.manual_seed(seed + 1)
+        ld_tr = DataLoader(Subset(ds_tr, tr_idx), batch_size=bs, shuffle=True,
+                           num_workers=num_workers, generator=g_tr)
+        ld_ho = DataLoader(Subset(ds_ev, ho_idx), batch_size=bs, shuffle=True,
+                           num_workers=num_workers, generator=g_ho)
+        ld_ho_eval = DataLoader(Subset(ds_ev, ho_idx), batch_size=bs, shuffle=False, num_workers=num_workers)
+        lr = float(self.args.get("gate_ho_lr", 0.05))
+        opt_name = str(self.args.get("gate_ho_opt", "adam")).lower()
+        if opt_name == "adam":
+            gate_opt = optim.Adam(params, lr=lr)
+        elif opt_name == "sgd":
+            gate_opt = optim.SGD(params, lr=lr, momentum=0.9)
+        else:
+            raise ValueError("gate_ho_opt must be 'adam' or 'sgd', got {!r}".format(opt_name))
+        E = max(1, int(self.args["epochs"]))
+        n_ep = max(1, min(int(self.args.get("gate_ho_epochs", 10)), E))
+        every = max(1, int(self.args.get("gate_ho_every", 2)))
+        logging.info("[SOFTK] task {} | setup | blocks={} | n_tr={} n_ho={} | phase1_epochs={}/{} | every={} | "
+                     "opt={} lr={} | beta0={}".format(
+                         self._cur_task, blocks, len(tr_idx), len(ho_idx), n_ep, E, every, opt_name, lr,
+                         [round(1.0 - float(bb.per_task_gates[self._cur_task][i].weights()[0]), 3) for i in blocks]))
+        return {"blocks": blocks, "params": params, "opt": gate_opt, "ld_tr": ld_tr, "ld_ho": ld_ho,
+                "ld_ho_eval": ld_ho_eval, "it": None, "epochs": n_ep, "every": every,
+                "n_tr": int(len(tr_idx)), "n_ho": int(len(ho_idx)), "steps": 0, "loss_sum": 0.0,
+                "acc_start": None, "acc_end": None}
+
+    def _next_ho_batch(self, sk):
+        if sk["it"] is None:
+            sk["it"] = iter(sk["ld_ho"])
+        try:
+            return next(sk["it"])
+        except StopIteration:
+            sk["it"] = iter(sk["ld_ho"])
+            return next(sk["it"])
+
+    def _gate_step(self, sk):
+        """One update of the held-out gates on one D_ho batch (same loss as training: ETF CE + ArcFace CE).
+        Gradients are taken w.r.t. the gate logits only (torch.autograd.grad), so no other .grad is touched."""
+        _, inputs, targets = self._next_ho_batch(sk)
+        inputs, targets = inputs.to(self._device), targets.to(self._device)
+        fake_targets = targets - self._known_classes
+        outputs = self._network(inputs, self._cur_task, Train=True)
+        loss = F.cross_entropy(outputs["logits"], fake_targets) + F.cross_entropy(
+            self._network.simple_fc(outputs["feature"], fake_targets)["logits"], fake_targets)
+        grads = torch.autograd.grad(loss, sk["params"], allow_unused=True)
+        sk["opt"].zero_grad()
+        for p, g in zip(sk["params"], grads):
+            p.grad = None if g is None else g.detach()
+        sk["opt"].step()
+        for p in sk["params"]:
+            p.grad = None
+        sk["steps"] += 1
+        sk["loss_sum"] += float(loss.item())
+
+    def _softk_finish(self, sk):
+        """End of phase 1: freeze the held-out gates and measure held-out accuracy again."""
+        for p in sk["params"]:
+            p.requires_grad = False
+        sk["acc_end"] = self._probe_acc(sk["ld_ho_eval"])
+        self._network.train()
+
+    def _log_softk(self, sk):
+        """[SOFTK] summary line for every gated task: beta per gated block, soft depth over the blocks between the
+        split point and 9 (7 + alpha_7 + alpha_8 when k = 7), and, with held-out gates, the phase-1 statistics."""
+        try:
+            bb = self._bb()
+            t = self._cur_task
+            w = bb.get_task_gate_weights(t)
+            betas = {i: round(1.0 - a, 3) for i, (a, _, on) in enumerate(w) if on}
+            lo = int(bb.select)
+            # A block without an applied gate runs its task LoRA alone (alpha = 0).
+            k_soft = (lo + sum(a for i, (a, _, on) in enumerate(w) if lo <= i < 9 and on)) if lo < 9 else None
+            msg = "[SOFTK] task {} | gate_learn={} | beta={} | k_soft={}".format(
+                t, self.gate_learn, betas, "-" if k_soft is None else "{:.3f}".format(k_soft))
+            if sk is not None:
+                msg += " | ho_blocks={} | steps={} | ho_loss={:.3f} | ho_acc start={:.2f} end={} | n_tr={} n_ho={}".format(
+                    sk["blocks"], sk["steps"], sk["loss_sum"] / max(sk["steps"], 1), sk["acc_start"],
+                    "-" if sk["acc_end"] is None else "{:.2f}".format(sk["acc_end"]), sk["n_tr"], sk["n_ho"])
+            logging.info(msg)
+        except Exception as e:
+            logging.info("[SOFTK] task {} | log failed: {}".format(self._cur_task, e))
+
     def _init_train(self, train_loader, test_loader, optimizer, scheduler):
         prog_bar = tqdm(range(self.args["init_epoch"]))
         for _, epoch in enumerate(prog_bar):
@@ -508,12 +633,18 @@ class Learner(BaseLearner):
             logging.info("[EMASCHED] task {} | schedule={} | n_tasks={} | c={} | alpha={:.5f} | w_new={:.3f}".format(
                 self._cur_task, self.args.get("ema_schedule"), int(self._cur_task) + 1,
                 float(self.args.get("ema_task_c", 1.0)), ema_alpha, 1.0 - ema_alpha ** E))
+        sk = self._softk
+        if sk is not None:
+            sk["acc_start"] = self._probe_acc(sk["ld_ho_eval"])
         prog_bar = tqdm(range(self.args["epochs"]))
         for _, epoch in enumerate(prog_bar):
             self._network.train()
             losses = 0.0
             correct, total = 0, 0
-            for i, (_, inputs, targets) in enumerate(train_loader):
+            # Soft-k phase 1: train on D_tr, held-out gates step on D_ho; phase 2: full data, gates frozen.
+            in_p1 = sk is not None and epoch < sk["epochs"]
+            loader = sk["ld_tr"] if in_p1 else train_loader
+            for i, (_, inputs, targets) in enumerate(loader):
                 inputs, targets = inputs.to(self._device), targets.to(self._device)
                 outputs = self._network(inputs,self._cur_task,Train=True)
                 logits = outputs["logits"]
@@ -529,6 +660,8 @@ class Learner(BaseLearner):
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
+                if in_p1 and (i + 1) % sk["every"] == 0:
+                    self._gate_step(sk)
                 losses += loss.item()
                 _, preds = torch.max(logits, dim=1)
                 correct += preds.eq(fake_targets.expand_as(preds)).cpu().sum()
@@ -536,11 +669,13 @@ class Learner(BaseLearner):
             scheduler.step()
             train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
             self._network.backbone.EMA(ema_alpha)
+            if sk is not None and epoch == sk["epochs"] - 1:
+                self._softk_finish(sk)
             info = "Task {}, Epoch {}/{} => Loss {:.3f}, Train_accy {:.2f}".format(
                 self._cur_task,
                 epoch + 1,
                 self.args["epochs"],
-                losses / len(train_loader),
+                losses / len(loader),
                 train_acc,
             )
             prog_bar.set_description(info)
