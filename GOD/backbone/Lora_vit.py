@@ -396,6 +396,12 @@ class VisionTransformer(nn.Module):
         # F3 (dynamic split only, off by default): Refined re-encodes EVERY task (also k_t >= K_coarse) from the
         # floor cache and runs blocks K_floor..depth-1 exactly as in training (that task's LoRA and gates).
         self.refined_from_floor = False
+        # Soft-k (stage 1, off by default): blocks whose per-task gate is learned on a held-out split of the
+        # task's data instead of the training split. These gates get their own floor / initial beta.
+        # Empty list = earlier behaviour (every gate built with gate_beta_min, beta = 0.5 at init).
+        self.gate_ho_blocks = []
+        self.gate_ho_beta_min = 0.0
+        self.gate_ho_init_beta = 0.5
         self.select_per_task = {}      # task_id -> split point k_t
         self._SL_floor = None          # cache of feature at depth K_floor (EMA pass)
         self.patch_embed = embed_layer(
@@ -455,14 +461,18 @@ class VisionTransformer(nn.Module):
             for idx in range(min(self.K_coarse, len(self.blocks))):
                 self.blocks[idx].copy_from(0, new_id)
         # Grow a fresh set of per-task gates for this task (micro gating).
+        ho = set(self.gate_ho_blocks)
         self.per_task_gates.append(
-            nn.ModuleList([LayerGate(beta_min=self.gate_beta_min) for _ in range(self.depth)])
+            nn.ModuleList([LayerGate(beta_min=self.gate_ho_beta_min, init_beta=self.gate_ho_init_beta)
+                           if idx in ho else LayerGate(beta_min=self.gate_beta_min)
+                           for idx in range(self.depth)])
         )
 
     def configure_split(self, dynamic=False, K_coarse=9, K_floor=6,
                         use_gating=False, gate_beta_min=0.0, gate_min_block=0,
                         gate_scope="global", lora_init_shared=False, ema_shallow_frozen=False,
-                        ema_gate_mix=False, refined_from_floor=False):
+                        ema_gate_mix=False, refined_from_floor=False,
+                        gate_ho_blocks=None, gate_ho_beta_min=0.0, gate_ho_init_beta=0.5):
         """Set up dynamic layer-splitting. Call right after model creation.
 
         With dynamic=False the model behaves exactly like the static paper.
@@ -482,6 +492,16 @@ class VisionTransformer(nn.Module):
         # F4 needs gates; it works with a static or a dynamic split.
         self.ema_gate_mix = bool(use_gating and ema_gate_mix)
         self.refined_from_floor = bool(dynamic and refined_from_floor)
+        # Soft-k: held-out gates only make sense where a gate is applied (use_gating, idx >= gate_min_block).
+        ho = sorted(set(int(i) for i in (gate_ho_blocks or [])))
+        if ho and not self.use_gating:
+            raise ValueError("gate_ho_blocks needs use_gating = True")
+        if ho and (ho[0] < self.gate_min_block or ho[-1] >= self.depth):
+            raise ValueError("gate_ho_blocks {} must lie in [gate_min_block = {}, depth = {})".format(
+                ho, self.gate_min_block, self.depth))
+        self.gate_ho_blocks = ho
+        self.gate_ho_beta_min = float(gate_ho_beta_min)
+        self.gate_ho_init_beta = float(gate_ho_init_beta)
         self.select = int(K_coarse)
 
     def get_task_k(self, task_id):
@@ -557,6 +577,24 @@ class VisionTransformer(nn.Module):
                     a = torch.stack([v.detach() for v in alphas]).mean()
                     out[idx] = (a, 1.0 - a)
         return out
+
+    def gate_params(self, task_id, blocks):
+        """Soft-k: parameters (gate logits) of task_id's gates on the given blocks."""
+        if not (0 <= task_id < len(self.per_task_gates)):
+            return []
+        out = []
+        for idx in blocks:
+            out.extend(list(self.per_task_gates[task_id][int(idx)].parameters()))
+        return out
+
+    def soft_depth(self, task_id, blocks):
+        """Soft-k: soft split depth of task_id over `blocks` = min(blocks) + sum of alpha (weight of LoRA 0).
+        For blocks [7, 8]: k_soft = 7 + alpha_7 + alpha_8, in [7, 9]; 9 = the static k = 9 path."""
+        blocks = sorted(int(i) for i in blocks)
+        if not blocks or not (0 <= task_id < len(self.per_task_gates)):
+            return None
+        with torch.no_grad():
+            return float(blocks[0] + sum(float(self.per_task_gates[task_id][i].weights()[0]) for i in blocks))
 
     def startEMA(self):
         for block in self.blocks:

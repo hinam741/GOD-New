@@ -49,8 +49,11 @@ class LayerGate(nn.Module):
     always receives gradient (prevents the beta->0 "dead branch" failure mode).
     """
 
-    def __init__(self, init_bias_shared: float = 0.5, beta_min: float = 0.0):
+    def __init__(self, init_bias_shared: float = 0.5, beta_min: float = 0.0, init_beta: float = None):
         super().__init__()
+        # Soft-k: init_beta (if given) sets the initial task weight beta directly (alpha = 1 - init_beta).
+        if init_beta is not None:
+            init_bias_shared = 1.0 - float(init_beta)
         p = max(min(init_bias_shared, 0.99), 0.01)
         self.logits = nn.Parameter(
             torch.tensor([math.log(p), math.log(1.0 - p)], dtype=torch.float32)
