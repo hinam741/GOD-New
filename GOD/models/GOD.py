@@ -506,14 +506,17 @@ class Learner(BaseLearner):
         E = max(1, int(self.args["epochs"]))
         n_ep = max(1, min(int(self.args.get("gate_ho_epochs", 10)), E))
         every = max(1, int(self.args.get("gate_ho_every", 2)))
+        loss_kind = str(self.args.get("gate_ho_loss", "full")).lower()
+        if loss_kind not in ("full", "etf"):
+            raise ValueError("gate_ho_loss must be 'full' or 'etf', got {!r}".format(loss_kind))
         logging.info("[SOFTK] task {} | setup | blocks={} | n_tr={} n_ho={} | phase1_epochs={}/{} | every={} | "
-                     "opt={} lr={} | beta0={}".format(
-                         self._cur_task, blocks, len(tr_idx), len(ho_idx), n_ep, E, every, opt_name, lr,
+                     "opt={} lr={} loss={} | beta0={}".format(
+                         self._cur_task, blocks, len(tr_idx), len(ho_idx), n_ep, E, every, opt_name, lr, loss_kind,
                          [round(1.0 - float(bb.per_task_gates[self._cur_task][i].weights()[0]), 3) for i in blocks]))
         return {"blocks": blocks, "params": params, "opt": gate_opt, "ld_tr": ld_tr, "ld_ho": ld_ho,
                 "ld_ho_eval": ld_ho_eval, "it": None, "epochs": n_ep, "every": every,
                 "n_tr": int(len(tr_idx)), "n_ho": int(len(ho_idx)), "steps": 0, "loss_sum": 0.0,
-                "acc_start": None, "acc_end": None}
+                "acc_start": None, "acc_end": None, "loss": loss_kind, "gnorm_sum": 0.0}
 
     def _next_ho_batch(self, sk):
         if sk["it"] is None:
@@ -531,9 +534,12 @@ class Learner(BaseLearner):
         inputs, targets = inputs.to(self._device), targets.to(self._device)
         fake_targets = targets - self._known_classes
         outputs = self._network(inputs, self._cur_task, Train=True)
-        loss = F.cross_entropy(outputs["logits"], fake_targets) + F.cross_entropy(
-            self._network.simple_fc(outputs["feature"], fake_targets)["logits"], fake_targets)
+        loss = F.cross_entropy(outputs["logits"], fake_targets)
+        if sk["loss"] == "full":   # "etf" = ETF CE only (no ArcFace margin term)
+            loss = loss + F.cross_entropy(
+                self._network.simple_fc(outputs["feature"], fake_targets)["logits"], fake_targets)
         grads = torch.autograd.grad(loss, sk["params"], allow_unused=True)
+        sk["gnorm_sum"] += float(sum(g.detach().abs().sum() for g in grads if g is not None)) / max(len(sk["params"]), 1)
         sk["opt"].zero_grad()
         for p, g in zip(sk["params"], grads):
             p.grad = None if g is None else g.detach()
@@ -567,6 +573,7 @@ class Learner(BaseLearner):
                 msg += " | ho_blocks={} | steps={} | ho_loss={:.3f} | ho_acc start={:.2f} end={} | n_tr={} n_ho={}".format(
                     sk["blocks"], sk["steps"], sk["loss_sum"] / max(sk["steps"], 1), sk["acc_start"],
                     "-" if sk["acc_end"] is None else "{:.2f}".format(sk["acc_end"]), sk["n_tr"], sk["n_ho"])
+                msg += " | gnorm={:.3e} | loss={}".format(sk["gnorm_sum"] / max(sk["steps"], 1), sk["loss"])
             logging.info(msg)
         except Exception as e:
             logging.info("[SOFTK] task {} | log failed: {}".format(self._cur_task, e))
