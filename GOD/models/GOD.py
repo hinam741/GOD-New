@@ -36,6 +36,12 @@ class Learner(BaseLearner):
         if self.gate_learn not in ("train", "heldout"):
             raise ValueError("gate_learn must be 'train' or 'heldout', got {!r}".format(self.gate_learn))
         self._softk = None
+        # TRACE (trunk-anchored replay for cross-task exposure); off when trace_lambda = 0 (earlier behaviour).
+        self.trace_lambda = float(args.get("trace_lambda", 0.0))
+        self._trace_M = None      # [classes seen, 2, d]: per-class mean of the trunk [CLS] token and of the mean patch token
+        self._trace_S = None      # same shape: per-dimension std (used only with trace_std)
+        self._trace_tasks = []    # task id -> (first class, end class)
+        self._trace_acc = None    # running sums for the [TRACE] line of the current task
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -92,6 +98,8 @@ class Learner(BaseLearner):
                                                              eta_min=self.args['min_lr'])
             self._init_train(train_loader, test_loader, optimizer, scheduler)
             self._network.backbone.startEMA()
+            if self.trace_lambda > 0:
+                self._trace_stats()   # trunk (LoRA 0) is frozen from here on: these statistics never drift
             result3 = self._compute_accuracy_EMA_Task(self._network, test_loader,Top=3)
             self.all_ema3.append(result3['top1_accuracy'])
         else:
@@ -146,6 +154,8 @@ class Learner(BaseLearner):
                 for param in self._network.backbone.per_task_gates[-1].parameters():
                     param.requires_grad = True
             self._network.to(self._device)
+            if self.trace_lambda > 0:
+                self._trace_stats()
             # Soft-k: held-out gates get their own optimizer and are left out of the main SGD.
             self._softk = None
             main_params = self._network.parameters()
@@ -170,6 +180,8 @@ class Learner(BaseLearner):
             if use_gate_now:
                 self._log_softk(self._softk)
             self._softk = None
+            if self.trace_lambda > 0:
+                self._trace_report(test_loader)
             if use_gate_now:
                 self._log_gates(k_t)
             if self.args.get("lora_init_shared", False) or self.args.get("ema_shallow_frozen", False):
@@ -578,6 +590,196 @@ class Learner(BaseLearner):
         except Exception as e:
             logging.info("[SOFTK] task {} | log failed: {}".format(self._cur_task, e))
 
+    # ------------------------------------------------------------------
+    # TRACE: trunk-anchored replay for cross-task exposure
+    # ------------------------------------------------------------------
+    def _net(self):
+        return self._network.module if hasattr(self._network, "module") else self._network
+
+    def _trace_depth(self):
+        """Depth of the frozen shared trunk = the static split point k (TRACE needs split_strategy fixed)."""
+        if self.split_strategy != "fixed":
+            raise ValueError("TRACE needs split_strategy = 'fixed', got {!r}".format(self.split_strategy))
+        return int(self.args["free"])
+
+    def _trace_stats(self):
+        """Per-class mean (and std) of the trunk [CLS] token and of the mean patch token for the classes of the
+        current task, on its train images with test-time transforms. The trunk is frozen after task 0, so
+        these statistics stay exact for the rest of the sequence."""
+        net, bb, dev = self._net(), self._bb(), self._device
+        depth = self._trace_depth()
+        a, b = int(self._known_classes), int(self._total_classes)
+        ds = self.data_manager.get_dataset(np.arange(a, b), source="train", mode="test")
+        ld = DataLoader(ds, batch_size=self.args["batch_size"], shuffle=False, num_workers=num_workers)
+        d = int(bb.embed_dim)
+        s1 = torch.zeros(b - a, 2, d, device=dev, dtype=torch.float64)
+        s2 = torch.zeros_like(s1)
+        cnt = torch.zeros(b - a, device=dev, dtype=torch.float64)
+        was = net.training
+        net.eval()
+        with torch.no_grad():
+            for _, x, y in ld:
+                x = x.to(dev)
+                y = (y.to(dev) - a).long()
+                H = bb.forward_trunk(x, depth)
+                f = torch.stack([H[:, 0], H[:, 1:].mean(dim=1)], dim=1).double()
+                s1.index_add_(0, y, f)
+                s2.index_add_(0, y, f * f)
+                cnt.index_add_(0, y, torch.ones_like(y, dtype=torch.float64))
+        net.train(was)
+        cnt = cnt.clamp_min(1.0)[:, None, None]
+        mu = (s1 / cnt).float()
+        sd = (s2 / cnt - (s1 / cnt) ** 2).clamp_min(1e-6).sqrt().float()
+        M = torch.zeros(b, 2, d, device=dev)
+        S = torch.ones(b, 2, d, device=dev)
+        if self._trace_M is not None:
+            n_old = min(self._trace_M.shape[0], a)
+            M[:n_old] = self._trace_M[:n_old]
+            S[:n_old] = self._trace_S[:n_old]
+        M[a:b] = mu
+        S[a:b] = sd
+        self._trace_M, self._trace_S = M, S
+        while len(self._trace_tasks) <= self._cur_task:
+            self._trace_tasks.append(None)
+        self._trace_tasks[self._cur_task] = (a, b)
+        logging.info("[TRACE] task {} | stats | classes {}-{} | depth {} | images {} | mean|mu_cls|={:.3f} mean|mu_pat|={:.3f}".format(
+            self._cur_task, a, b - 1, depth, int(cnt.sum().item()) if cnt.numel() else 0,
+            float(mu[:, 0].norm(dim=1).mean()), float(mu[:, 1].norm(dim=1).mean())))
+
+    def _trace_translate(self, H, y_from, y_to):
+        """Move trunk tokens H of classes y_from to the statistics of classes y_to: the [CLS] token and every
+        patch token are shifted by the difference of class means (trace_std: also rescaled by the std ratio)."""
+        M, S = self._trace_M, self._trace_S
+        Ht = H.clone()
+        if bool(self.args.get("trace_std", False)):
+            r = S[y_to] / S[y_from]                                     # B, 2, d
+            Ht[:, 0] = M[y_to][:, 0] + (H[:, 0] - M[y_from][:, 0]) * r[:, 0]
+            Ht[:, 1:] = M[y_to][:, 1].unsqueeze(1) + (H[:, 1:] - M[y_from][:, 1].unsqueeze(1)) * r[:, 1].unsqueeze(1)
+        else:
+            dm = M[y_to] - M[y_from]
+            Ht[:, 0] = H[:, 0] + dm[:, 0]
+            Ht[:, 1:] = H[:, 1:] + dm[:, 1].unsqueeze(1)
+        return Ht
+
+    def _trace_true_logit(self, Ht, c, tasks):
+        """Logit of the own (frozen) head for class c of each pseudo sample; no gradient."""
+        net = self._net()
+        out = torch.zeros(Ht.shape[0], device=Ht.device)
+        with torch.no_grad():
+            for j in tasks:
+                a, b = self._trace_tasks[j]
+                idx = ((c >= a) & (c < b)).nonzero(as_tuple=True)[0]
+                if idx.numel() == 0:
+                    continue
+                lg = net.logits_from_trunk(Ht[idx], j)
+                out[idx] = lg.gather(1, (c[idx] - a).unsqueeze(1)).squeeze(1)
+        return out
+
+    def _trace_loss(self, inputs, targets, logits, fake_targets):
+        """L_old (the new head must not claim translated old-class samples) + L_new (the new head must beat
+        R sampled old heads on its own images). Only the current task's parameters receive gradient."""
+        net, bb, dev = self._net(), self._bb(), self._device
+        t = int(self._cur_task)
+        depth = self._trace_depth()
+        if int(bb.select) != depth:
+            raise RuntimeError("TRACE: backbone.select = {} differs from trunk depth {}".format(bb.select, depth))
+        m = float(self.args.get("trace_margin", 1.0))
+        R = max(1, min(int(self.args.get("trace_R", 2)), t))
+        sel = torch.randperm(t)[:R].tolist()
+        old_cls = torch.cat([torch.arange(*self._trace_tasks[j]) for j in sel]).to(dev)
+        with torch.no_grad():
+            H = bb.forward_trunk(inputs, depth)
+        c = old_cls[torch.randint(len(old_cls), (H.shape[0],), device=dev)]
+        Ht = self._trace_translate(H, targets.long(), c)
+        s_new = net.logits_from_trunk(Ht, t)                              # gradient -> task t
+        s_true = self._trace_true_logit(Ht, c, sel)
+        l_old = F.softplus(torch.logsumexp(s_new, dim=1) - s_true + m).mean()
+        steal = float((s_new.detach().max(dim=1).values > s_true).float().mean())
+        l_new = torch.zeros((), device=dev)
+        win = float("nan")
+        if bool(self.args.get("trace_new", True)):
+            with torch.no_grad():
+                lse_old, max_old = None, None
+                for j in sel:
+                    lg = net.logits_from_trunk(H, j)
+                    l1, m1 = torch.logsumexp(lg, dim=1), lg.max(dim=1).values
+                    lse_old = l1 if lse_old is None else torch.maximum(lse_old, l1)
+                    max_old = m1 if max_old is None else torch.maximum(max_old, m1)
+            s_own = logits.gather(1, fake_targets.unsqueeze(1)).squeeze(1)   # main forward, gradient -> task t
+            l_new = F.softplus(lse_old - s_own + m).mean()
+            win = float((s_own.detach() > max_old).float().mean())
+        acc = self._trace_acc
+        if acc is not None:
+            acc["old"] += float(l_old.detach())
+            acc["new"] += float(l_new.detach())
+            acc["steal"] += steal
+            acc["win"] += 0.0 if win != win else win
+            acc["n"] += 1
+        return l_old + l_new
+
+    def _trace_report(self, test_loader):
+        """[TRACE] training summary of the task, and [TRFID] (analysis only, test data, no training effect):
+        per old task, the share of its real test images the newest head steals (max logit above the own head's
+        logit of the true class) and the same share for pseudo samples translated from the newest task's test
+        images. Close values support the translation assumption."""
+        acc, t = self._trace_acc, int(self._cur_task)
+        if acc is not None and acc["n"] > 0:
+            n = acc["n"]
+            logging.info("[TRACE] task {} | train | L_old={:.4f} L_new={:.4f} | pseudo_steal={:.3f} new_win={:.3f} | steps={} | "
+                         "lambda={} m={} R={} std={} new={}".format(
+                             t, acc["old"] / n, acc["new"] / n, acc["steal"] / n, acc["win"] / n, n,
+                             self.trace_lambda, self.args.get("trace_margin", 1.0), self.args.get("trace_R", 2),
+                             bool(self.args.get("trace_std", False)), bool(self.args.get("trace_new", True))))
+        if not bool(self.args.get("trace_fid", True)) or t < 1:
+            return
+        try:
+            net, bb, dev = self._net(), self._bb(), self._device
+            depth = self._trace_depth()
+            cap = int(self.args.get("trace_fid_n", 1000))
+            a_new, b_new = self._trace_tasks[t]
+            Ho, yo, Hn, yn = [], [], [], []
+            no, nn_ = 0, 0
+            was = net.training
+            net.eval()
+            with torch.no_grad():
+                for _, x, y in test_loader:
+                    y = y.to(dev)
+                    keep_o = y < a_new
+                    keep_n = y >= a_new
+                    if (keep_o.any() and no < cap) or (keep_n.any() and nn_ < cap):
+                        H = bb.forward_trunk(x.to(dev), depth)
+                        if keep_o.any() and no < cap:
+                            Ho.append(H[keep_o]); yo.append(y[keep_o]); no += int(keep_o.sum())
+                        if keep_n.any() and nn_ < cap:
+                            Hn.append(H[keep_n]); yn.append(y[keep_n]); nn_ += int(keep_n.sum())
+                    if no >= cap and nn_ >= cap:
+                        break
+                Ho, yo = torch.cat(Ho)[:cap], torch.cat(yo)[:cap].long()
+                Hn, yn = torch.cat(Hn)[:cap], torch.cat(yn)[:cap].long()
+                real, pseudo = [], []
+                for j in range(t):
+                    a, b = self._trace_tasks[j]
+                    idx = ((yo >= a) & (yo < b)).nonzero(as_tuple=True)[0]
+                    if idx.numel() > 0:
+                        st = self._trace_true_logit(Ho[idx], yo[idx], [j])
+                        sn = net.logits_from_trunk(Ho[idx], t).max(dim=1).values
+                        real.append(float((sn > st).float().mean()))
+                    else:
+                        real.append(float("nan"))
+                    c = torch.randint(a, b, (Hn.shape[0],), device=dev)
+                    Ht = self._trace_translate(Hn, yn, c)
+                    st = self._trace_true_logit(Ht, c, [j])
+                    sn = net.logits_from_trunk(Ht, t).max(dim=1).values
+                    pseudo.append(float((sn > st).float().mean()))
+            net.train(was)
+            fmt = lambda v: "[" + ", ".join("nan" if x != x else "{:.3f}".format(x) for x in v) + "]"
+            mr = [x for x in real if x == x]
+            logging.info("[TRFID] task {} | real={} | pseudo={} | mean real={:.3f} pseudo={:.3f} | n_old={} n_new={}".format(
+                t, fmt(real), fmt(pseudo), sum(mr) / max(len(mr), 1), sum(pseudo) / max(len(pseudo), 1),
+                int(Ho.shape[0]), int(Hn.shape[0])))
+        except Exception as e:
+            logging.info("[TRFID] task {} | failed: {}".format(t, e))
+
     def _init_train(self, train_loader, test_loader, optimizer, scheduler):
         prog_bar = tqdm(range(self.args["init_epoch"]))
         for _, epoch in enumerate(prog_bar):
@@ -643,6 +845,7 @@ class Learner(BaseLearner):
         sk = self._softk
         if sk is not None:
             sk["acc_start"] = self._probe_acc(sk["ld_ho_eval"])
+        self._trace_acc = {"old": 0.0, "new": 0.0, "steal": 0.0, "win": 0.0, "n": 0}
         prog_bar = tqdm(range(self.args["epochs"]))
         for _, epoch in enumerate(prog_bar):
             self._network.train()
@@ -664,6 +867,8 @@ class Learner(BaseLearner):
                     classlogits , fake_targets
                 )
                 loss = loss_etf + loss_ac
+                if self.trace_lambda > 0 and self._cur_task > 0:
+                    loss = loss + self.trace_lambda * self._trace_loss(inputs, targets, logits, fake_targets)
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()

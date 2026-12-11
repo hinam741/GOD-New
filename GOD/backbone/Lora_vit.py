@@ -682,6 +682,25 @@ class VisionTransformer(nn.Module):
 
         return outcome,SL_x
 
+    def forward_trunk(self, x, depth=None):
+        """TRACE: token sequence at the output of block select-1 (the shared trunk, LoRA 0, no gate).
+        Valid only for a static split whose gates start at or above `select`: then every task's path is
+        identical to this up to block select-1 and the trunk is frozen after task 0."""
+        if self.dynamic_split:
+            raise ValueError("forward_trunk needs a static split (split_strategy fixed)")
+        depth = int(self.select if depth is None else depth)
+        if self.use_gating and self.gate_min_block < depth:
+            raise ValueError("forward_trunk needs gate_min_block >= trunk depth ({} < {})".format(self.gate_min_block, depth))
+        B = x.shape[0]
+        x = self.patch_embed(x)
+        cls_tokens = self.cls_token.expand(B, -1, -1)
+        x = torch.cat((cls_tokens, x), dim=1)
+        x = x + self.pos_embed
+        x = self.pos_drop(x)
+        for idx in range(depth):
+            x = self.blocks[idx](x, [0])
+        return x
+
     def forward(self, x,lora_ids=[0],ifEMA=False):
         x,SL_x = self.forward_features(x,lora_ids,ifEMA)
         if self.head_dist is not None:

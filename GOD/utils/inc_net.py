@@ -187,6 +187,11 @@ class IncrementalNet_ETF_mutli_lora(BaseNet):
         output["logits"] = logits
         return output
 
+    def logits_from_trunk(self, H, task_id):
+        """TRACE: logits of head `task_id` for trunk tokens H (blocks select..11 with that task's LoRA + gates)."""
+        feature = self.backbone.forward_SL(H, [int(task_id)])
+        return self.fc(feature, int(task_id))
+
     def extract_vector(self, x, lora_ids=None):
         lora_ids = self._cur_task if lora_ids is None else lora_ids
         if self.model_type == 'cnn':
