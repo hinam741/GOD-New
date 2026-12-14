@@ -1,3 +1,4 @@
+import os
 import numpy as np
 from torchvision import datasets, transforms
 from utils.toolkit import split_images_labels
@@ -8,6 +9,31 @@ class iData(object):
     test_trsf = []
     common_trsf = []
     class_order = None
+
+
+def _resolve_split(root, split):
+    """Return root/split. Fail loudly if root has train/test/val folders but not this split
+    (otherwise ImageFolder(root) would turn the split names into class labels)."""
+    if not root:
+        raise FileNotFoundError("Dataset path is not configured: set dataset_root in the experiment config.")
+    path = os.path.join(root, split)
+    if os.path.isdir(path):
+        return path
+    siblings = [d for d in ("train", "test", "val") if os.path.isdir(os.path.join(root, d))]
+    if siblings:
+        raise FileNotFoundError(
+            f"Split '{split}' not found in {root} (found: {siblings}). Set train_split/test_split in the config."
+        )
+    return root
+
+
+def _imagefolder_data(args):
+    """ImageFolder train/test from config keys dataset_root, train_split, test_split."""
+    args = args or {}
+    root = args.get("dataset_root")
+    train_dset = datasets.ImageFolder(_resolve_split(root, args.get("train_split", "train")))
+    test_dset = datasets.ImageFolder(_resolve_split(root, args.get("test_split", "val")))
+    return (*split_images_labels(train_dset.imgs), *split_images_labels(test_dset.imgs))
 
 
 class iCIFAR10(iData):
@@ -140,8 +166,9 @@ class iCIFAR224(iData):
         self.class_order = np.arange(100).tolist()
 
     def download_data(self):
-        train_dataset = datasets.cifar.CIFAR100("", train=True, download=True)
-        test_dataset = datasets.cifar.CIFAR100("", train=False, download=True)
+        root = (self.args or {}).get("dataset_root") or ""  # folder holding cifar-100-python/
+        train_dataset = datasets.cifar.CIFAR100(root, train=True, download=True)
+        test_dataset = datasets.cifar.CIFAR100(root, train=False, download=True)
         self.train_data, self.train_targets = train_dataset.data, np.array(
             train_dataset.targets
         )
@@ -228,15 +255,7 @@ class iImageNetR(iData):
         self.class_order = np.arange(200).tolist()
 
     def download_data(self):
-        # assert 0, "You should specify the folder of your dataset"
-        train_dir = ""
-        test_dir = ""
-
-        train_dset = datasets.ImageFolder(train_dir)
-        test_dset = datasets.ImageFolder(test_dir)
-
-        self.train_data, self.train_targets = split_images_labels(train_dset.imgs)
-        self.test_data, self.test_targets = split_images_labels(test_dset.imgs)
+        self.train_data, self.train_targets, self.test_data, self.test_targets = _imagefolder_data(self.args)
 
 
 class iImageNetA(iData):
@@ -248,16 +267,30 @@ class iImageNetA(iData):
 
     class_order = np.arange(200).tolist()
 
+    def __init__(self, args=None):
+        super().__init__()
+        self.args = args or {}
+
     def download_data(self):
-        # assert 0, "You should specify the folder of your dataset"
-        train_dir = ""
-        test_dir = ""
+        self.train_data, self.train_targets, self.test_data, self.test_targets = _imagefolder_data(self.args)
 
-        train_dset = datasets.ImageFolder(train_dir)
-        test_dset = datasets.ImageFolder(test_dir)
 
-        self.train_data, self.train_targets = split_images_labels(train_dset.imgs)
-        self.test_data, self.test_targets = split_images_labels(test_dset.imgs)
+class DomainNet(iData):
+    """One DomainNet domain (e.g. Clipart) prepared as ImageFolder train/<class>/ + test/<class>/ (notebook CELL 2c).
+    Same transforms as the other ImageFolder datasets of the original code (build_transform)."""
+    use_path = True
+
+    train_trsf = build_transform(True, None)
+    test_trsf = build_transform(False, None)
+    common_trsf = []
+
+    def __init__(self, args=None):
+        super().__init__()
+        self.args = args or {}
+
+    def download_data(self):
+        self.train_data, self.train_targets, self.test_data, self.test_targets = _imagefolder_data(self.args)
+        self.class_order = np.arange(len(np.unique(self.train_targets))).tolist()
 
 
 class CUB(iData):

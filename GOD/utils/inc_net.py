@@ -100,7 +100,7 @@ class IncrementalNet_ETF_mutli_lora(BaseNet):
         fc = Multi_lora_etf(out_dim, in_dim, Hiddensize, increment)
         return fc
     def generate_simplefc(self, in_dim, out_dim):
-        fc = ArcFace(in_dim, out_dim,m=self.args["m"])
+        fc = ArcFace(in_dim, out_dim, s=self.args.get("s", 30.0), m=self.args["m"])  # s: config (paper 64), default 30 = original
         return fc
     def update_simplefc(self, nb_classes):
         fc = self.generate_simplefc(self.feature_dim, nb_classes)
