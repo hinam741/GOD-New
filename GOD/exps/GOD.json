@@ -30,6 +30,20 @@
     "print_forget":true,
     "free": 9,
     "alpha": 0.9,
-    "m": 0.4
+    "m": 0.4,
+
+    "nullsplit": false,
+    "ns_mode": "all",
+    "ns_eps": 0.97,
+    "ns_rank": 16,
+    "ns_lr": null,
+    "ns_scale": null,
+    "ns_rho_min": null,
+    "ns_sel_form": "mask",
+    "ns_batches": 20,
+    "ns_probe": false,
+    "ns_drift_log": false,
+    "ns_drift_n": 128,
+    "log_wp_tp": false
 
 }

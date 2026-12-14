@@ -60,6 +60,10 @@ class LinearList(nn.Linear, LoRALayer):
         )
         self.task_scaling_EMA = lora_alpha / r
         self.task_scalings = []  # 每个任务的缩放因子
+        # --- NullSplit (tắt mặc định: ns_B is None -> forward giữ nguyên) ---
+        self.register_buffer('ns_A', None)
+        self.register_parameter('ns_B', None)
+        self.ns_scale = 1.0
         # 冻结预训练权重
         self.weight.requires_grad = False
         self.reset_parameters()
@@ -92,6 +96,24 @@ class LinearList(nn.Linear, LoRALayer):
             else:  # 最后一个模块
                 self.lora_As[i].requires_grad_(True)
                 self.lora_Bs[i].requires_grad_(True)
+
+    def ns_begin(self, A: torch.Tensor, scale: float):
+        """Mở adapter null: A (r_ns×in) cố định, B (out×r_ns) = 0 và được học."""
+        self.ns_A = A.to(device=self.weight.device, dtype=self.weight.dtype)
+        self.ns_B = nn.Parameter(self.weight.new_zeros((self.out_features, A.shape[0])))
+        self.ns_scale = float(scale)
+
+    def ns_merge(self):
+        """Gộp s·B·A vào trọng số dùng chung rồi bỏ adapter. Trả về ‖ΔW‖_F."""
+        if self.ns_B is None:
+            return 0.0
+        with torch.no_grad():
+            dW = self.ns_scale * (self.ns_B @ self.ns_A)
+            self.weight.data.add_(dW)
+            nrm = float(dW.norm())
+        self.ns_B = None
+        self.ns_A = None
+        return nrm
 
     def add_task(self, r: int = None, lora_alpha: int = None):
 
@@ -133,6 +155,8 @@ class LinearList(nn.Linear, LoRALayer):
             result += lora_output
             return {'result': result, 'loraValue': lora_output}
         else:
+            if self.ns_B is not None:
+                result = result + ((x @ self.ns_A.transpose(0, 1)) @ self.ns_B.transpose(0, 1)) * self.ns_scale
             for lora_id in lora_ids:
                 if 0 <= lora_id < len(self.lora_As):
                     lora_A = self.lora_As[lora_id]
@@ -215,6 +239,12 @@ class Attention(nn.Module):
         self.k_proj.EMA(alpha)
         self.v_proj.EMA(alpha)
 
+    def ns_begin(self, A, scale):
+        for proj in (self.q_proj, self.k_proj, self.v_proj):  # Q,K,V cùng đầu vào -> dùng chung A
+            proj.ns_begin(A, scale)
+    def ns_merge(self):
+        return sum(p.ns_merge() for p in (self.q_proj, self.k_proj, self.v_proj))
+
     def freeze_lora(self,lora_ids: list, A_loras: bool,B_loras:bool):
         self.q_proj.freeze_lora(lora_ids,A_loras,B_loras)
         self.k_proj.freeze_lora(lora_ids,A_loras,B_loras)
@@ -270,6 +300,10 @@ class Block(nn.Module):
         self.mlp_drop = nn.Dropout(drop)
     def unfreeze_lora(self,lora_ids):
         self.attn.unfreeze_lora(lora_ids)
+    def ns_begin(self, A, scale):
+        self.attn.ns_begin(A, scale)
+    def ns_merge(self):
+        return self.attn.ns_merge()
     def add_task(self):
         self.cur_loraid = self.attn.add_task()
     def freeze_lora(self,lora_ids: list, A_loras: bool,B_loras:bool):
@@ -364,6 +398,18 @@ class VisionTransformer(nn.Module):
         for block in self.blocks[lengh1:]:
             block.unfreeze_lora(lora_ids)
         print(lengh1)
+    def ns_begin(self, As: dict, scale: float):
+        """As: {block_index: A (r_ns×768)} — chỉ các block thân chung (< select) được mở."""
+        for l, A in As.items():
+            self.blocks[l].ns_begin(A, scale)
+    def ns_merge(self):
+        """Gộp mọi adapter null đang mở; trả {block: ‖ΔW‖_F}."""
+        out = {}
+        for l, blk in enumerate(self.blocks):
+            n = blk.ns_merge()
+            if n > 0:
+                out[l] = n
+        return out
     def startEMA(self):
         for block in self.blocks:
             block.startEMA()
