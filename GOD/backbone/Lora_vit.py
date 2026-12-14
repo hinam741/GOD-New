@@ -402,6 +402,9 @@ class VisionTransformer(nn.Module):
         self.gate_ho_blocks = []
         self.gate_ho_beta_min = 0.0
         self.gate_ho_init_beta = 0.5
+        # ReGOD: when set, F4 averages the gates of tasks 1 .. ema_gate_upto-1 only (the Coarse path as it was
+        # before the newest task), so features of the previous Coarse model can be extracted after add_task.
+        self.ema_gate_upto = None
         self.select_per_task = {}      # task_id -> split point k_t
         self._SL_floor = None          # cache of feature at depth K_floor (EMA pass)
         self.patch_embed = embed_layer(
@@ -567,6 +570,8 @@ class VisionTransformer(nn.Module):
         Blocks below `first_block` or with no applied gate get None. alpha = weight of LoRA 0."""
         out = [None] * len(self.blocks)
         n = len(self.per_task_gates)
+        if getattr(self, "ema_gate_upto", None) is not None:
+            n = min(n, int(self.ema_gate_upto))
         if not self.use_gating or n < 2:
             return out
         with torch.no_grad():

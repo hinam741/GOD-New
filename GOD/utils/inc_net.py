@@ -166,7 +166,16 @@ class IncrementalNet_ETF_mutli_lora(BaseNet):
         output["logits"] = logits
         output["SL_x"] = SL_x
         output["SL_floor"] = getattr(self.backbone, "_SL_floor", None)
+        output["feature"] = feature      # ReGOD: Coarse feature f(x)
         return output
+
+    def forward_all_heads(self, x):
+        """ReGOD: logits of every head i <= cur_task through its own path (as the All mode), kept per task."""
+        out = []
+        for i in range(self._cur_task + 1):
+            feature, _ = self.backbone(x, [i])
+            out.append(self.fc(feature, i))
+        return out
     def forwardnew(self, x, loraids, x_floor=None):
         output = {}
         logits = []

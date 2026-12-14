@@ -42,6 +42,11 @@ class Learner(BaseLearner):
         self._trace_S = None      # same shape: per-dimension std (used only with trace_std)
         self._trace_tasks = []    # task id -> (first class, end class)
         self._trace_acc = None    # running sums for the [TRACE] line of the current task
+        # ReGOD: calibrated task router on the Coarse (EMA) feature; post-hoc, does not change training.
+        self.regod = bool(args.get("regod", False))
+        self._ca = None           # Coarse-space class statistics + unified cosine classifier
+        self._ca_old = None       # Coarse features of the current task's images under the previous Coarse model
+        self._regod_hist = {}     # mode -> accuracy curve
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -102,6 +107,8 @@ class Learner(BaseLearner):
                 self._trace_stats()   # trunk (LoRA 0) is frozen from here on: these statistics never drift
             result3 = self._compute_accuracy_EMA_Task(self._network, test_loader,Top=3)
             self.all_ema3.append(result3['top1_accuracy'])
+            if self.regod:
+                self._regod_end_task(test_loader)
         else:
             self._network.backbone.add_task()
             self.lora_ids.append(self._cur_task)
@@ -154,6 +161,8 @@ class Learner(BaseLearner):
                 for param in self._network.backbone.per_task_gates[-1].parameters():
                     param.requires_grad = True
             self._network.to(self._device)
+            if self.regod:
+                self._regod_begin_task()
             if self.trace_lambda > 0:
                 self._trace_stats()
             # Soft-k: held-out gates get their own optimizer and are left out of the main SGD.
@@ -190,6 +199,8 @@ class Learner(BaseLearner):
                 self._log_ema_gate()
             result3 = self._compute_accuracy_EMA_Task(self._network, test_loader,Top=3)
             self.all_ema3.append(result3['top1_accuracy'])
+            if self.regod:
+                self._regod_end_task(test_loader)
 
     # ------------------------------------------------------------------
     # E21-gap (direction 3, fix_baseline.md section 8)
@@ -779,6 +790,236 @@ class Learner(BaseLearner):
                 int(Ho.shape[0]), int(Hn.shape[0])))
         except Exception as e:
             logging.info("[TRFID] task {} | failed: {}".format(t, e))
+
+    # ------------------------------------------------------------------
+    # ReGOD: within-task prediction from the task heads x task prediction from a calibrated router
+    # on the Coarse (EMA) feature. Runs after each task, inside an RNG save / restore, so the
+    # training of the base model (G0) is unchanged.
+    # ------------------------------------------------------------------
+    def _rng_get(self):
+        import random
+        return (torch.get_rng_state(),
+                torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                np.random.get_state(), random.getstate())
+
+    def _rng_set(self, s):
+        import random
+        torch.set_rng_state(s[0])
+        if s[1] is not None:
+            torch.cuda.set_rng_state_all(s[1])
+        np.random.set_state(s[2])
+        random.setstate(s[3])
+
+    def _regod_loader(self):
+        """Train images of the current task with test-time transforms, fixed order, private generator."""
+        a, b = int(self._known_classes), int(self._total_classes)
+        ds = self.data_manager.get_dataset(np.arange(a, b), source="train", mode="test")
+        g = torch.Generator()
+        g.manual_seed(int(self.args["seed"]) + 5000 + int(self._cur_task))
+        return DataLoader(ds, batch_size=self.args["batch_size"], shuffle=False, num_workers=num_workers, generator=g)
+
+    def _regod_feats(self, loader, upto=None):
+        """Coarse feature f(x) (shared trunk + EMA adapter + F4 mean gates) for every image of `loader`.
+        upto = t leaves the gates of tasks >= t out of the F4 mean (the Coarse model before task t)."""
+        net, bb, dev = self._net(), self._bb(), self._device
+        old = bb.ema_gate_upto
+        bb.ema_gate_upto = upto
+        fs, ys = [], []
+        try:
+            net.eval()
+            with torch.no_grad():
+                for _, x, y in loader:
+                    fs.append(net.forward_EMA(x.to(dev))["feature"].float())
+                    ys.append(y.to(dev).long())
+        finally:
+            bb.ema_gate_upto = old
+        return torch.cat(fs), torch.cat(ys)
+
+    def _regod_begin_task(self):
+        """Start of task t >= 1 (after add_task, before training): Coarse features of the task's train images
+        under the previous Coarse model, for the drift compensation at the end of the task."""
+        self._ca_old = None
+        if str(self.args.get("ca_drift", "sdc")) != "sdc" or self._ca is None:
+            return
+        rng, was = self._rng_get(), self._net().training
+        try:
+            self._ca_old = self._regod_feats(self._regod_loader(), upto=int(self._cur_task))
+        finally:
+            self._rng_set(rng)
+            self._net().train(was)
+
+    def _regod_end_task(self, test_loader):
+        rng, was = self._rng_get(), self._net().training
+        try:
+            self._regod_update_stats()
+            self._regod_train_router()
+            self._regod_eval(test_loader)
+        except Exception:
+            import traceback
+            logging.info("[REGOD] task {} | failed:\n{}".format(self._cur_task, traceback.format_exc()))
+        finally:
+            self._ca_old = None
+            self._rng_set(rng)
+            self._net().train(was)
+
+    def _regod_update_stats(self):
+        """(1) SDC-style drift compensation of the old class means in Coarse space; (2) mean, per-class variance
+        and the shared within-class scatter for the classes of the current task."""
+        dev = self._device
+        a, b = int(self._known_classes), int(self._total_classes)
+        f_new, y = self._regod_feats(self._regod_loader())
+        d = int(f_new.shape[1])
+        ca = self._ca
+        if ca is None:
+            ca = {"mu": torch.zeros(0, d, device=dev), "var": torch.zeros(0, d, device=dev),
+                  "S": torch.zeros(d, d, device=dev, dtype=torch.float64), "N": 0, "K": 0,
+                  "W": None, "tasks": [], "drift": []}
+        drift = float("nan")
+        if self._ca_old is not None and a > 0 and ca["mu"].shape[0] >= a:
+            f_old, y_old = self._ca_old
+            if f_old.shape == f_new.shape and torch.equal(y_old, y):
+                delta = f_new - f_old
+                mu_old = ca["mu"][:a]
+                d2 = torch.cdist(f_old, mu_old) ** 2                       # N x a
+                sig2 = d2.median(dim=0).values.clamp_min(1e-8)              # a
+                w = torch.exp(-d2 / (2.0 * sig2))
+                shift = (w.t() @ delta) / w.sum(dim=0).clamp_min(1e-12).unsqueeze(1)
+                ca["mu"] = torch.cat([mu_old + shift, ca["mu"][a:]])
+                drift = float(shift.norm(dim=1).mean() / mu_old.norm(dim=1).mean().clamp_min(1e-12))
+            else:
+                logging.info("[REGOD] task {} | drift skipped: old / new feature sets differ".format(self._cur_task))
+        mus, vs = [], []
+        for c in range(a, b):
+            fc = f_new[y == c]
+            if fc.shape[0] == 0:
+                mus.append(torch.zeros(d, device=dev))
+                vs.append(torch.zeros(d, device=dev))
+                continue
+            m = fc.mean(dim=0)
+            r = (fc - m).double()
+            ca["S"] += r.t() @ r
+            ca["N"] += int(fc.shape[0])
+            ca["K"] += 1
+            mus.append(m)
+            vs.append(fc.var(dim=0, unbiased=False))
+        ca["mu"] = torch.cat([ca["mu"][:a], torch.stack(mus)])
+        ca["var"] = torch.cat([ca["var"][:a], torch.stack(vs)])
+        ca["tasks"].append((a, b))
+        ca["drift"].append(drift)
+        self._ca = ca
+
+    def _regod_train_router(self):
+        """Unified cosine classifier W on pseudo features drawn from N(mu_c, Sigma) for every class seen."""
+        ca, dev = self._ca, self._device
+        C, d = ca["mu"].shape
+        ns = int(self.args.get("ca_ns", 256))
+        E = int(self.args.get("ca_epochs", 5))
+        lr = float(self.args.get("ca_lr", 0.01))
+        s = float(self.args.get("ca_scale", 20.0))
+        bs = int(self.args.get("ca_bs", 256))
+        shrink = float(self.args.get("ca_shrink", 0.01))
+        kind = str(self.args.get("ca_cov", "shared"))
+        g = torch.Generator(device=dev)
+        g.manual_seed(int(self.args["seed"]) + 6000 + int(self._cur_task))
+        if kind == "shared":
+            Sig = ca["S"] / max(ca["N"] - ca["K"], 1)
+            Sig = Sig + shrink * Sig.diagonal().mean().clamp_min(1e-12) * torch.eye(d, device=dev, dtype=Sig.dtype)
+            L = torch.linalg.cholesky(Sig).float()
+        elif kind != "diag":
+            raise ValueError("ca_cov must be 'shared' or 'diag', got {!r}".format(kind))
+        Z, Y = [], []
+        for c in range(C):
+            eps = torch.randn(ns, d, generator=g, device=dev)
+            if kind == "shared":
+                z = ca["mu"][c] + eps @ L.t()
+            else:
+                v = ca["var"][c]
+                z = ca["mu"][c] + eps * (v + shrink * v.mean().clamp_min(1e-12)).sqrt()
+            Z.append(z)
+            Y.append(torch.full((ns,), c, device=dev, dtype=torch.long))
+        Z, Y = torch.cat(Z), torch.cat(Y)
+        W0 = F.normalize(ca["mu"], dim=1).clone()
+        if ca["W"] is not None:
+            W0[:ca["W"].shape[0]] = ca["W"]
+        W = nn.Parameter(W0)
+        opt = optim.SGD([W], lr=lr, momentum=0.9)
+        with torch.enable_grad():
+            for _ in range(E):
+                perm = torch.randperm(Z.shape[0], generator=g, device=dev)
+                for i in range(0, Z.shape[0], bs):
+                    idx = perm[i:i + bs]
+                    logits = s * F.linear(F.normalize(Z[idx], dim=1), F.normalize(W, dim=1))
+                    loss = F.cross_entropy(logits, Y[idx])
+                    opt.zero_grad()
+                    loss.backward()
+                    opt.step()
+        ca["W"] = W.detach()
+        with torch.no_grad():
+            acc = float((F.linear(F.normalize(Z, dim=1), F.normalize(ca["W"], dim=1)).argmax(1) == Y).float().mean()) * 100
+        logging.info("[REGOD] task {} | router | classes {} | ns {} | cov {} | shrink {} | epochs {} | pseudo_acc {:.2f} | drift_rel {}".format(
+            self._cur_task, C, ns, kind, shrink, E, acc,
+            "-" if ca["drift"][-1] != ca["drift"][-1] else "{:.4f}".format(ca["drift"][-1])))
+
+    def _regod_eval(self, test_loader):
+        """Accuracy on all classes seen so far of Coarse-CA, Refined-CA, All-CA (several gamma), and the task-
+        prediction accuracy of three routers: the winning head of GOD All, raw Coarse logits, and P_CA."""
+        ca, net, dev = self._ca, self._net(), self._device
+        tasks = ca["tasks"]
+        T = len(tasks)
+        C = tasks[-1][1]
+        task_of = torch.zeros(C, dtype=torch.long, device=dev)
+        for i, (a, b) in enumerate(tasks):
+            task_of[a:b] = i
+        gammas = [float(v) for v in self.args.get("ca_gammas", [0.5, 1.0, 2.0])]
+        s = float(self.args.get("ca_scale", 20.0))
+        topk = int(self.args.get("ca_topk", 3))
+        Wn = F.normalize(ca["W"], dim=1)
+        hits = {"coarse_ca": 0, "refined_ca": 0, "all_chk": 0, "tp_all": 0, "tp_coarse": 0, "tp_ca": 0}
+        for gm in gammas:
+            hits["all_ca" if gm == 1.0 else "all_ca_g{:g}".format(gm)] = 0
+        n = 0
+        net.eval()
+        with torch.no_grad():
+            for _, x, y in test_loader:
+                x, y = x.to(dev), y.to(dev).long()
+                B = y.shape[0]
+                res = net.forward_EMA(x)
+                q = torch.softmax(s * F.linear(F.normalize(res["feature"].float(), dim=1), Wn), dim=1)
+                P = torch.stack([q[:, a:b].sum(dim=1) for a, b in tasks], dim=1).clamp_min(1e-12)
+                logP = P.log()
+                heads = net.forward_all_heads(x)
+                wp = [torch.log_softmax(h[:, :b - a].float(), dim=1) for h, (a, b) in zip(heads, tasks)]
+                yt = task_of[y]
+                hits["coarse_ca"] += int((q.argmax(dim=1) == y).sum())
+                sc1 = None
+                for gm in gammas:
+                    sc = torch.cat([wp[i] + gm * logP[:, i:i + 1] for i in range(T)], dim=1)
+                    hits["all_ca" if gm == 1.0 else "all_ca_g{:g}".format(gm)] += int((sc.argmax(dim=1) == y).sum())
+                    if gm == 1.0:
+                        sc1 = sc
+                if sc1 is None:
+                    sc1 = torch.cat([wp[i] + logP[:, i:i + 1] for i in range(T)], dim=1)
+                topc = q.topk(min(topk, q.shape[1]), dim=1).indices
+                sel = torch.zeros(B, T, dtype=torch.bool, device=dev)
+                sel.scatter_(1, task_of[topc], True)
+                sc_ref = sc1.masked_fill(~sel[:, task_of], float("-inf"))
+                hits["refined_ca"] += int((sc_ref.argmax(dim=1) == y).sum())
+                raw_all = torch.cat(heads, dim=1)
+                hits["all_chk"] += int((raw_all.argmax(dim=1) == y).sum())
+                hits["tp_all"] += int((task_of[raw_all.argmax(dim=1).clamp_max(C - 1)] == yt).sum())
+                hits["tp_coarse"] += int((task_of[res["logits"].argmax(dim=1).clamp_max(C - 1)] == yt).sum())
+                hits["tp_ca"] += int((P.argmax(dim=1) == yt).sum())
+                n += B
+        acc = {k: 100.0 * v / max(n, 1) for k, v in hits.items()}
+        for k, v in acc.items():
+            self._regod_hist.setdefault(k, []).append(round(v, 2))
+        others = " ".join("{}={:.2f}".format(k, acc[k]) for k in acc if k.startswith("all_ca_g"))
+        logging.info("[REGOD] task {} | all_ca={:.2f} | {} | refined_ca={:.2f} | coarse_ca={:.2f} | all_chk={:.2f} | n={}".format(
+            self._cur_task, acc.get("all_ca", float("nan")), others, acc["refined_ca"], acc["coarse_ca"], acc["all_chk"], n))
+        logging.info("[REGODTP] task {} | tp_all={:.2f} tp_coarse={:.2f} tp_ca={:.2f}".format(
+            self._cur_task, acc["tp_all"], acc["tp_coarse"], acc["tp_ca"]))
+        for k, h in self._regod_hist.items():
+            logging.info("[REGOD] {} curve: {} | avg={:.2f}".format(k, h, sum(h) / len(h)))
 
     def _init_train(self, train_loader, test_loader, optimizer, scheduler):
         prog_bar = tqdm(range(self.args["init_epoch"]))
