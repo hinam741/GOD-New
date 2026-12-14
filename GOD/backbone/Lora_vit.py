@@ -11,7 +11,6 @@ from timm.models.vision_transformer import PatchEmbed
 from timm.models.registry import register_model
 import torch.nn.functional as F
 from collections import OrderedDict
-from utils.dynamic_split import LayerGate
 import torch
 
 class LoRALayer():
@@ -120,14 +119,7 @@ class LinearList(nn.Linear, LoRALayer):
             return w.transpose(0, 1) if self.fan_in_fan_out else w  
         nn.Linear.train(self, mode)
     
-    def forward(self, x: torch.Tensor, lora_ids: list = [0],ifEMA= False,
-                gate=None, shared_id: int = 0):
-        """gate: optional (alpha, beta) tuple for micro gating.
-
-        When provided and the requested task differs from shared_id,
-        output = alpha * Shared_LoRA(x) + beta * TaskSpecific_LoRA(x)
-        (plus frozen pretrained weight), per Paper/3 Eq.(3).
-        """
+    def forward(self, x: torch.Tensor, lora_ids: list = [0],ifEMA= False):
         def T(w):
             return w.transpose(0, 1) if self.fan_in_fan_out else w
         result = F.linear(x, T(self.weight), bias=self.bias)
@@ -136,36 +128,11 @@ class LinearList(nn.Linear, LoRALayer):
             lora_A = self.lora_emaA
             lora_B = self.lora_emaB
             scaling = self.task_scaling_EMA
-            # F4 (ema_gate_mix): on a gated block the coarse (EMA) path mixes like training,
-            # alpha_bar * Shared_LoRA(x) + beta_bar * EMA_LoRA(x), with the gates averaged over tasks.
-            if gate is not None and 0 <= shared_id < len(self.lora_As):
-                alpha, beta = gate
-                d = self.lora_dropout(x)
-                shared_out = (d @ self.lora_As[shared_id].transpose(0, 1) @ self.lora_Bs[shared_id].transpose(0, 1)) \
-                    * self.task_scalings[shared_id]
-                ema_out = (d @ lora_A.transpose(0, 1) @ lora_B.transpose(0, 1)) * scaling
-                lora_output = alpha * shared_out + beta * ema_out
-                result += lora_output
-                return {'result': result, 'loraValue': lora_output}
             lora_output += self.lora_dropout(x) @ lora_A.transpose(0, 1) @ lora_B.transpose(0, 1)
             lora_output = lora_output * scaling
             result += lora_output
             return {'result': result, 'loraValue': lora_output}
         else:
-            # Micro-gating path: exactly one task id requested
-            if gate is not None and len(lora_ids) == 1 and lora_ids[0] != shared_id \
-                    and 0 <= shared_id < len(self.lora_As) and 0 <= lora_ids[0] < len(self.lora_As):
-                alpha, beta = gate
-                task_id = lora_ids[0]
-                sA, sB, tA, tB = self.lora_As[shared_id], self.lora_Bs[shared_id], \
-                    self.lora_As[task_id], self.lora_Bs[task_id]
-                s_scale, t_scale = self.task_scalings[shared_id], self.task_scalings[task_id]
-                d = self.lora_dropout(x)
-                shared_out = (d @ sA.transpose(0, 1) @ sB.transpose(0, 1)) * s_scale
-                task_out = (d @ tA.transpose(0, 1) @ tB.transpose(0, 1)) * t_scale
-                lora_output = alpha * shared_out + beta * task_out
-                result += lora_output
-                return {'result': result, 'loraValue': lora_output}
             for lora_id in lora_ids:
                 if 0 <= lora_id < len(self.lora_As):
                     lora_A = self.lora_As[lora_id]
@@ -206,17 +173,6 @@ class LinearList(nn.Linear, LoRALayer):
         else:
             raise ValueError(f"Invalid lora_id. loraidA should be between 0 and {len(self.lora_As)-1}, "
                             f"and loraidB should be between 0 and {len(self.lora_As)-1}.")
-
-    def copy_from(self, src_id: int, dst_id: int):
-        """F1: overwrite the values of LoRA `dst_id` with those of LoRA `src_id`, in place.
-        Unlike copy_lora_weights (which rebinds the ParameterList entry to a clone) this keeps the
-        same Parameter object, so any optimizer / hook holding it stays valid."""
-        n = len(self.lora_As)
-        if not (0 <= src_id < n and 0 <= dst_id < n):
-            raise ValueError(f"Invalid lora ids: src {src_id}, dst {dst_id}, have {n} LoRA modules.")
-        with torch.no_grad():
-            self.lora_As[dst_id].data.copy_(self.lora_As[src_id].data)
-            self.lora_Bs[dst_id].data.copy_(self.lora_Bs[src_id].data)
 
     
 class Attention(nn.Module):
@@ -271,17 +227,13 @@ class Attention(nn.Module):
         self.q_proj.copy_lora_weights(loraidA,loraidB,A_loras,B_loras)
         self.k_proj.copy_lora_weights(loraidA,loraidB,A_loras,B_loras)
         self.v_proj.copy_lora_weights(loraidA,loraidB,A_loras,B_loras)   
-    def copy_from(self, src_id: int, dst_id: int):
-        self.q_proj.copy_from(src_id, dst_id)
-        self.k_proj.copy_from(src_id, dst_id)
-        self.v_proj.copy_from(src_id, dst_id)
 
-    def forward(self, x,lora_ids=[0],ifEMA=False, gate=None):
+    def forward(self, x,lora_ids=[0],ifEMA=False):
         B, N, C = x.shape
 
-        q = self.q_proj(x,lora_ids,ifEMA, gate=gate)['result']
-        k = self._shape(self.k_proj(x,lora_ids,ifEMA, gate=gate)['result'], -1, B).view(B * self.num_heads, -1, self.head_dim)
-        v = self._shape(self.v_proj(x,lora_ids,ifEMA, gate=gate)['result'], -1, B).view(B * self.num_heads, -1, self.head_dim)
+        q = self.q_proj(x,lora_ids,ifEMA)['result']
+        k = self._shape(self.k_proj(x,lora_ids,ifEMA)['result'], -1, B).view(B * self.num_heads, -1, self.head_dim)
+        v = self._shape(self.v_proj(x,lora_ids,ifEMA)['result'], -1, B).view(B * self.num_heads, -1, self.head_dim)
         q = self._shape(q, N, B).view(B * self.num_heads, -1, self.head_dim)
 
         # attn = (q @ k.transpose(-2, -1)) * self.scale
@@ -330,11 +282,9 @@ class Block(nn.Module):
         self.attn.EMA(alpha)
     def copy_lora_weights(self, loraidA: int, loraidB: int,A_loras: bool,B_loras:bool):
         self.attn.copy_lora_weights(loraidA,loraidB,A_loras,B_loras)
-    def copy_from(self, src_id: int, dst_id: int):
-        self.attn.copy_from(src_id, dst_id)
 
-    def forward(self, x,lora_ids=[0],ifEMA=False, gate=None):
-        x = x + self.drop_path(self.attn(self.norm1(x),lora_ids,ifEMA, gate=gate))
+    def forward(self, x,lora_ids=[0],ifEMA=False):
+        x = x + self.drop_path(self.attn(self.norm1(x),lora_ids,ifEMA))
         residual = x
         x = self.mlp_drop(self.act(self.fc1(self.norm2(x))))
         x = self.drop_path(self.mlp_drop(self.fc2(x)))
@@ -360,53 +310,6 @@ class VisionTransformer(nn.Module):
         norm_layer = norm_layer or partial(nn.LayerNorm, eps=1e-6)
         act_layer = act_layer or nn.GELU
         self.select=9
-        # Dynamic & Adaptive Layer Splitting (Paper/1 + Paper/3):
-        # per-block learnable gates mixing Shared LoRA (task 0) and
-        # current Task-specific LoRA. Disabled by default -> exact paper behavior.
-        self.use_gating = False
-        self.k_history = []
-        # --- Dynamic split config (defaults reproduce the static paper) ---
-        # K_coarse = global shared-trunk depth for the coarse/refined cache
-        #            (== the paper's fixed k = 9).
-        # K_floor  = universal shared depth; a domain-shifted task may lower its
-        #            split point k_t down to K_floor (never below).
-        self.dynamic_split = False
-        self.K_coarse = 9
-        self.K_floor = 6
-        self.gate_beta_min = 0.0
-        # E14: gates are applied only on blocks idx >= gate_min_block (0 = every block,
-        # the earlier behaviour). Setting it to K_coarse keeps the shared trunk
-        # (blocks 0..K_coarse-1, the part the EMA / coarse cache runs) free of gates,
-        # so the EMA trunk matches the function that was trained.
-        self.gate_min_block = 0
-        # E15: gate_scope = "global" (default) -> gate on blocks idx >= gate_min_block for every task
-        # (E14 behaviour); "task_k" -> gate on blocks idx >= max(gate_min_block, k_t of that task),
-        # i.e. only on the blocks whose task LoRA is actually trained.
-        self.gate_scope = "global"
-        # F1 / F2 (dynamic split only, both off by default = earlier behaviour):
-        #   lora_init_shared   : a new task's LoRA on blocks < K_coarse starts from LoRA 0 (task 0), not from the previous task
-        #   ema_shallow_frozen : EMA() leaves blocks < K_coarse untouched (they stay equal to LoRA 0 after startEMA)
-        # With both on, the shared trunk (blocks 0..K_coarse-1) seen by the coarse / refined caches is exactly LoRA 0.
-        self.lora_init_shared = False
-        self.ema_shallow_frozen = False
-        # F4 (off by default): with gating on, the coarse (EMA) pass applies on every gated block above the
-        # coarse cache the mean gate of the tasks learned so far (alpha_bar * LoRA 0 + beta_bar * EMA),
-        # instead of the EMA adapter alone. Caches (SL_x, _SL_floor) and hence Refined are unchanged.
-        self.ema_gate_mix = False
-        # F3 (dynamic split only, off by default): Refined re-encodes EVERY task (also k_t >= K_coarse) from the
-        # floor cache and runs blocks K_floor..depth-1 exactly as in training (that task's LoRA and gates).
-        self.refined_from_floor = False
-        # Soft-k (stage 1, off by default): blocks whose per-task gate is learned on a held-out split of the
-        # task's data instead of the training split. These gates get their own floor / initial beta.
-        # Empty list = earlier behaviour (every gate built with gate_beta_min, beta = 0.5 at init).
-        self.gate_ho_blocks = []
-        self.gate_ho_beta_min = 0.0
-        self.gate_ho_init_beta = 0.5
-        # ReGOD: when set, F4 averages the gates of tasks 1 .. ema_gate_upto-1 only (the Coarse path as it was
-        # before the newest task), so features of the previous Coarse model can be extracted after add_task.
-        self.ema_gate_upto = None
-        self.select_per_task = {}      # task_id -> split point k_t
-        self._SL_floor = None          # cache of feature at depth K_floor (EMA pass)
         self.patch_embed = embed_layer(
             img_size=img_size, patch_size=patch_size, in_chans=in_chans, embed_dim=embed_dim)
         num_patches = self.patch_embed.num_patches
@@ -425,11 +328,6 @@ class VisionTransformer(nn.Module):
             )
             for i in range(depth)])
         self.norm = norm_layer(embed_dim)
-        self.depth = depth
-        self.layer_gates = nn.ModuleList([LayerGate() for _ in range(depth)])
-        # Per-task gates (Level-2 micro gating). Each task owns its own gates so
-        # that training a new task never changes how old tasks are computed.
-        self.per_task_gates = nn.ModuleList()
 
         # Representation layer
         if representation_size and not distilled:
@@ -456,179 +354,22 @@ class VisionTransformer(nn.Module):
     def add_task(self):
         for block in self.blocks:
             self.cur_loraid =block.add_task()
-        # F1: shared trunk = LoRA 0. LinearList.add_task copied the previous task's LoRA; overwrite the
-        # blocks of the shared trunk (< K_coarse) with LoRA 0 so every task starts from the same trunk.
-        # (new id from the LoRA count: Block.add_task / Attention.add_task do not return the id)
-        new_id = len(self.blocks[0].attn.q_proj.lora_As) - 1
-        if self.lora_init_shared and new_id > 0:
-            for idx in range(min(self.K_coarse, len(self.blocks))):
-                self.blocks[idx].copy_from(0, new_id)
-        # Grow a fresh set of per-task gates for this task (micro gating).
-        ho = set(self.gate_ho_blocks)
-        self.per_task_gates.append(
-            nn.ModuleList([LayerGate(beta_min=self.gate_ho_beta_min, init_beta=self.gate_ho_init_beta)
-                           if idx in ho else LayerGate(beta_min=self.gate_beta_min)
-                           for idx in range(self.depth)])
-        )
-
-    def configure_split(self, dynamic=False, K_coarse=9, K_floor=6,
-                        use_gating=False, gate_beta_min=0.0, gate_min_block=0,
-                        gate_scope="global", lora_init_shared=False, ema_shallow_frozen=False,
-                        ema_gate_mix=False, refined_from_floor=False,
-                        gate_ho_blocks=None, gate_ho_beta_min=0.0, gate_ho_init_beta=0.5):
-        """Set up dynamic layer-splitting. Call right after model creation.
-
-        With dynamic=False the model behaves exactly like the static paper.
-        """
-        self.dynamic_split = bool(dynamic)
-        self.K_coarse = int(K_coarse)
-        self.K_floor = int(K_floor)
-        self.use_gating = bool(use_gating)
-        self.gate_beta_min = float(gate_beta_min)
-        self.gate_min_block = max(0, int(gate_min_block))
-        if gate_scope not in ("global", "task_k"):
-            raise ValueError("gate_scope must be 'global' or 'task_k', got {!r}".format(gate_scope))
-        self.gate_scope = gate_scope
-        # F1 / F2 only make sense with a dynamic split; with a static split they are ignored.
-        self.lora_init_shared = bool(dynamic and lora_init_shared)
-        self.ema_shallow_frozen = bool(dynamic and ema_shallow_frozen)
-        # F4 needs gates; it works with a static or a dynamic split.
-        self.ema_gate_mix = bool(use_gating and ema_gate_mix)
-        self.refined_from_floor = bool(dynamic and refined_from_floor)
-        # Soft-k: held-out gates only make sense where a gate is applied (use_gating, idx >= gate_min_block).
-        ho = sorted(set(int(i) for i in (gate_ho_blocks or [])))
-        if ho and not self.use_gating:
-            raise ValueError("gate_ho_blocks needs use_gating = True")
-        if ho and (ho[0] < self.gate_min_block or ho[-1] >= self.depth):
-            raise ValueError("gate_ho_blocks {} must lie in [gate_min_block = {}, depth = {})".format(
-                ho, self.gate_min_block, self.depth))
-        self.gate_ho_blocks = ho
-        self.gate_ho_beta_min = float(gate_ho_beta_min)
-        self.gate_ho_init_beta = float(gate_ho_init_beta)
-        self.select = int(K_coarse)
-
-    def get_task_k(self, task_id):
-        """Split point k_t for a task (defaults to K_coarse = natural task)."""
-        return int(self.select_per_task.get(task_id, self.K_coarse))
-
-    def gate_start(self, task_id):
-        """First block index on which task_id's gate is applied (E14 / E15)."""
-        if self.gate_scope == "task_k":
-            return max(self.gate_min_block, self.get_task_k(task_id))
-        return self.gate_min_block
-
     def freeze_lora(self,lora_ids: list, A_loras: bool,B_loras:bool):
         for block in self.blocks:
             block.freeze_lora(lora_ids,A_loras,B_loras)
 
     def unfreeze_lora(self,lora_ids,select=9):
-        # `select` here is the per-task split point k_t: blocks [k_t, depth)
-        # are opened (task-specific), blocks [0, k_t) stay shared/frozen.
-        lengh1 = int(select)
-        if not hasattr(self, 'k_history'):
-            self.k_history = []
-        self.k_history.append(lengh1)
-        # Record k_t for this task (used by the two-tier refined inference).
-        for lid in lora_ids:
-            self.select_per_task[int(lid)] = lengh1
-        # In static mode the global trunk depth == k_t. In dynamic mode the
-        # coarse-trunk cache depth MUST stay at K_coarse (global) so the
-        # single-trunk fast path and TL_ema remain well-defined; per-task depth
-        # is tracked separately in select_per_task.
-        if not self.dynamic_split:
-            self.select = lengh1
-        else:
-            self.select = int(self.K_coarse)
+        lengh1 = select
+        self.select = lengh1
         for block in self.blocks[lengh1:]:
             block.unfreeze_lora(lora_ids)
         print(lengh1)
-    def set_task_gating(self, enabled=True):
-        """Enable/disable micro gating (Shared vs Task-specific mixing)."""
-        self.use_gating = enabled
-    def get_gate_weights(self):
-        """Return list of (alpha, beta) per block for logging/analysis."""
-        out = []
-        for g in self.layer_gates:
-            a, b = g.weights()
-            out.append((a.item(), b.item()))
-        return out
-    def get_task_gate_weights(self, task_id):
-        """E16: (alpha, beta) of every block for one task's micro gates, plus whether the
-        gate is actually applied on that block (use_gating and idx >= gate_start(task_id)).
-        alpha = weight of Shared LoRA (task 0), beta = weight of the task LoRA."""
-        out = []
-        if not (0 <= task_id < len(self.per_task_gates)):
-            return out
-        with torch.no_grad():
-            for idx, g in enumerate(self.per_task_gates[task_id]):
-                a, b = g.weights()
-                out.append((float(a), float(b), bool(self.use_gating and idx >= self.gate_start(task_id))))
-        return out
-    def ema_gate_weights(self, first_block=0):
-        """F4: per block, the gate (alpha_bar, beta_bar) averaged over the tasks 1..T learned so far,
-        counting a task only on the blocks where its gate is applied (idx >= gate_start(task)).
-        Blocks below `first_block` or with no applied gate get None. alpha = weight of LoRA 0."""
-        out = [None] * len(self.blocks)
-        n = len(self.per_task_gates)
-        if getattr(self, "ema_gate_upto", None) is not None:
-            n = min(n, int(self.ema_gate_upto))
-        if not self.use_gating or n < 2:
-            return out
-        with torch.no_grad():
-            for idx in range(max(0, int(first_block)), len(self.blocks)):
-                alphas = [self.per_task_gates[t][idx].weights()[0] for t in range(1, n)
-                          if idx >= self.gate_start(t)]
-                if alphas:
-                    a = torch.stack([v.detach() for v in alphas]).mean()
-                    out[idx] = (a, 1.0 - a)
-        return out
-
-    def gate_params(self, task_id, blocks):
-        """Soft-k: parameters (gate logits) of task_id's gates on the given blocks."""
-        if not (0 <= task_id < len(self.per_task_gates)):
-            return []
-        out = []
-        for idx in blocks:
-            out.extend(list(self.per_task_gates[task_id][int(idx)].parameters()))
-        return out
-
-    def soft_depth(self, task_id, blocks):
-        """Soft-k: soft split depth of task_id over `blocks` = min(blocks) + sum of alpha (weight of LoRA 0).
-        For blocks [7, 8]: k_soft = 7 + alpha_7 + alpha_8, in [7, 9]; 9 = the static k = 9 path."""
-        blocks = sorted(int(i) for i in blocks)
-        if not blocks or not (0 <= task_id < len(self.per_task_gates)):
-            return None
-        with torch.no_grad():
-            return float(blocks[0] + sum(float(self.per_task_gates[task_id][i].weights()[0]) for i in blocks))
-
     def startEMA(self):
         for block in self.blocks:
             block.startEMA()
     def EMA(self,alpha):
-        for idx, block in enumerate(self.blocks):
-            # F2: keep the shared trunk of the EMA adapter equal to LoRA 0 (set by startEMA after task 0)
-            if self.ema_shallow_frozen and idx < self.K_coarse:
-                continue
+        for block in self.blocks:
             block.EMA(alpha)
-    def shared_trunk_deviation(self, task_id, k_t):
-        """F1 / F2 check (logging only). Returns
-        (max |LoRA_task - LoRA_0| over blocks < k_t, max |EMA - LoRA_0| over blocks < K_coarse),
-        over q / k / v A and B matrices. Both are 0 when F1 + F2 hold; None if task_id has no LoRA."""
-        dev_task, dev_ema = 0.0, 0.0
-        with torch.no_grad():
-            for idx, blk in enumerate(self.blocks):
-                for proj in (blk.attn.q_proj, blk.attn.k_proj, blk.attn.v_proj):
-                    if task_id >= len(proj.lora_As):
-                        return None
-                    if idx < int(k_t):
-                        dev_task = max(dev_task,
-                                       float((proj.lora_As[task_id] - proj.lora_As[0]).abs().max()),
-                                       float((proj.lora_Bs[task_id] - proj.lora_Bs[0]).abs().max()))
-                    if idx < self.K_coarse:
-                        dev_ema = max(dev_ema,
-                                      float((proj.lora_emaA - proj.lora_As[0]).abs().max()),
-                                      float((proj.lora_emaB - proj.lora_Bs[0]).abs().max()))
-        return dev_task, dev_ema
     def copy_lora_weights(self, loraidA: int, loraidB: int,A_loras: bool,B_loras:bool):
         for block in self.blocks:
             block.copy_lora_weights(loraidA,loraidB,A_loras,B_loras)
@@ -657,27 +398,10 @@ class VisionTransformer(nn.Module):
         x = x + self.pos_embed
         x = self.pos_drop(x)
         SL_x = None
-        self._SL_floor = None
-        # Depth at which the (global) coarse shared feature is cached.
-        cache_coarse = (self.K_coarse if self.dynamic_split else self.select)
-        # Per-task gate selection (micro gating) only on the single-id train path.
-        gate_task = lora_ids[0] if (len(lora_ids) == 1) else None
-        g_start = self.gate_start(gate_task) if gate_task is not None else 0
-        # F4: mean gates for the coarse (EMA) pass, only above the coarse cache so SL_x / _SL_floor stay as before.
-        ema_g = self.ema_gate_weights(first_block=cache_coarse) if (ifEMA and self.ema_gate_mix) else None
         for idx, blk in enumerate(self.blocks):
-            g = None
-            if self.use_gating and not ifEMA and gate_task is not None \
-                    and idx >= g_start \
-                    and 0 <= gate_task < len(self.per_task_gates):
-                g = self.per_task_gates[gate_task][idx].weights()
-            elif ema_g is not None:
-                g = ema_g[idx]
-            x = blk(x,lora_ids,ifEMA, gate=g)
-            if ifEMA and idx == cache_coarse - 1:
+            x = blk(x,lora_ids,ifEMA)
+            if (ifEMA and idx == self.select-1):
                 SL_x = x
-            if ifEMA and self.dynamic_split and idx == self.K_floor - 1:
-                self._SL_floor = x
         if self.global_pool:
             x = x[:, 1:, :].mean(dim=1)  # global pool without cls token
             outcome = self.fc_norm(x)
@@ -686,25 +410,6 @@ class VisionTransformer(nn.Module):
             outcome = x[:, 0]
 
         return outcome,SL_x
-
-    def forward_trunk(self, x, depth=None):
-        """TRACE: token sequence at the output of block select-1 (the shared trunk, LoRA 0, no gate).
-        Valid only for a static split whose gates start at or above `select`: then every task's path is
-        identical to this up to block select-1 and the trunk is frozen after task 0."""
-        if self.dynamic_split:
-            raise ValueError("forward_trunk needs a static split (split_strategy fixed)")
-        depth = int(self.select if depth is None else depth)
-        if self.use_gating and self.gate_min_block < depth:
-            raise ValueError("forward_trunk needs gate_min_block >= trunk depth ({} < {})".format(self.gate_min_block, depth))
-        B = x.shape[0]
-        x = self.patch_embed(x)
-        cls_tokens = self.cls_token.expand(B, -1, -1)
-        x = torch.cat((cls_tokens, x), dim=1)
-        x = x + self.pos_embed
-        x = self.pos_drop(x)
-        for idx in range(depth):
-            x = self.blocks[idx](x, [0])
-        return x
 
     def forward(self, x,lora_ids=[0],ifEMA=False):
         x,SL_x = self.forward_features(x,lora_ids,ifEMA)
@@ -719,62 +424,24 @@ class VisionTransformer(nn.Module):
             x = self.head(x)
         return x,SL_x
     def forward_SL(self,x,lora_ids):
-        # Static refined path: apply the same per-task gates as in training (single task id),
-        # on the same blocks (idx >= gate_min_block). Without gating _task_gate returns None.
-        single = lora_ids[0] if len(lora_ids) == 1 else None
-        for j, blk in enumerate(self.blocks[self.select:]):
-            g = self._task_gate(single, self.select + j) if single is not None else None
-            x = blk(x, lora_ids, gate=g)
-        return self._finalize(x)
-
-    def _finalize(self, x):
-        """Shared tail (norm + optional global pool + head) used by refined mode."""
+        for idx, blk in enumerate(self.blocks[self.select:]):
+            x = blk(x,lora_ids)
         if self.global_pool:
             x = x[:, 1:, :].mean(dim=1)  # global pool without cls token
             outcome = self.fc_norm(x)
         else:
             x = self.norm(x)
-            outcome = x[:, 0]
+            x = x[:, 0]
         if self.head_dist is not None:
-            x, x_dist = self.head(outcome[0]), self.head_dist(outcome[1])
+            x, x_dist = self.head(x[0]), self.head_dist(x[1])  # x must be a tuple
             if self.training and not torch.jit.is_scripting():
+                # during inference, return the average of both classifier predictions
                 return x, x_dist
             else:
                 return (x + x_dist) / 2
-        return self.head(outcome)
-
-    def _task_gate(self, task_id, idx):
-        if self.use_gating and 0 <= task_id < len(self.per_task_gates) and idx >= self.gate_start(task_id):
-            return self.per_task_gates[task_id][idx].weights()
-        return None
-
-    def forward_SL_dynamic(self, x_coarse, x_floor, task_id, k_t):
-        """Two-tier refined-mode feature for `task_id` given its split point k_t.
-
-        Natural task (k_t >= K_coarse) OR static mode: run deep blocks on the
-            coarse cache -> identical fast path to the static method.
-        Shifted task (k_t < K_coarse): re-encode from the floor cache, running
-            shared blocks [K_floor:k_t] (LoRA id 0) then task blocks [k_t:].
-        """
-        if self.dynamic_split and self.refined_from_floor and x_floor is not None:
-            # F3: no task trains blocks < K_floor (k_t >= K_floor), so every task's LoRA and the EMA adapter equal
-            # LoRA 0 there and x_floor matches the training path of every task. From K_floor on, run the task's own
-            # path: its LoRA (== LoRA 0 below k_t when lora_init_shared is on) and its gates.
-            x = x_floor
-            for idx in range(self.K_floor, len(self.blocks)):
-                x = self.blocks[idx](x, [task_id], gate=self._task_gate(task_id, idx))
-            return self._finalize(x)
-        if (not self.dynamic_split) or k_t >= self.K_coarse or x_floor is None:
-            x = x_coarse
-            for idx in range(self.K_coarse, len(self.blocks)):
-                x = self.blocks[idx](x, [task_id], gate=self._task_gate(task_id, idx))
-            return self._finalize(x)
-        x = x_floor
-        for idx in range(self.K_floor, k_t):
-            x = self.blocks[idx](x, [0])                      # shared LoRA segment
-        for idx in range(k_t, len(self.blocks)):
-            x = self.blocks[idx](x, [task_id], gate=self._task_gate(task_id, idx))
-        return self._finalize(x)
+        else:
+            x = self.head(x)
+        return x
 
 
 
