@@ -1,0 +1,239 @@
+"""RetroGOD — phần gắn vào Learner (mixin). Xem .md/RetroGOD_plan.md.
+
+Gọi `_retro_after_task()` ở cuối `_train` (sau `_log_wp_tp`). Mọi bước bọc `rng_guard`
+và không ghi vào trọng số mạng => `[MODE]` của run bật retro trùng run tắt.
+"""
+import logging
+from itertools import islice, zip_longest
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Subset
+
+from utils.null_space import rng_guard
+from utils import retro as R
+
+
+class RetroMixin:
+    # ------------------------------------------------------------ khởi tạo
+    def _retro_init(self):
+        a = self.args
+        self._rg_on = bool(a.get("retro", False))
+        self._rg_stats = {}      # j -> HeadStats
+        self._rg_bank = {}       # j -> {t: tensor fp16 [n,768]} OOD thật của đầu j từ task t > j
+        self._rg_h0 = {}         # j -> (ID ảnh test, z_j tham chiếu)
+        self._rg_cfg = dict(
+            lambda_ood=a.get("rg_lambda_ood", 1.0), lambda_reg=a.get("rg_lambda_reg", 1e-3),
+            epochs=a.get("rg_epochs", 5), lr=a.get("rg_lr", 1e-3),
+            ood_loss=a.get("rg_ood_loss", "uniform"), margin_m=a.get("rg_margin_m", None),
+            val_frac=a.get("rg_val_frac", 0.1), pseudo_per_class=a.get("rg_pseudo_per_class", 200),
+            bs=256)
+
+    # ------------------------------------------------------------ tiện ích
+    def _rg_classes(self, t):
+        a = sum(self.data_manager.get_task_size(u) for u in range(t))
+        return np.arange(a, a + self.data_manager.get_task_size(t))
+
+    def _rg_loader(self, classes, source, n_max=None, tag=0, bs=None, key=None):
+        ds = self.data_manager.get_dataset(classes, source=source, mode="test")
+        if n_max is not None and len(ds) > n_max:
+            task_key = self._cur_task if key is None else key
+            rs = np.random.RandomState(int(self.args["seed"]) * 1000 + task_key * 10 + tag + 7)
+            ds = Subset(ds, np.sort(rs.choice(len(ds), n_max, replace=False)))
+        return DataLoader(ds, batch_size=bs or self.args["batch_size"], shuffle=False, num_workers=8)
+
+    def _rg_gen(self, t, j, tag=0):
+        g = torch.Generator()
+        g.manual_seed(int(self.args["seed"]) * 100003 + t * 997 + j * 31 + tag)
+        return g
+
+    # ------------------------------------------------------------ H0
+    def _rg_h0_ref(self, j):
+        ld = self._rg_loader(self._rg_classes(j), "test", n_max=64, bs=64, key=j)
+        z, _, ids = R.extract_path_feats(self._network.backbone, ld, self._device, [j], return_ids=True)
+        return ids, z[j]
+
+    def _rg_h0_check(self, t):
+        worst = 0.0
+        for j in range(t):
+            ids, z = self._rg_h0_ref(j)
+            ref_ids, ref = self._rg_h0[j]
+            if not torch.equal(ids, ref_ids):
+                raise RuntimeError(f"H0 probe IDs differ for head {j} at task {t}")
+            scale = ref.norm(dim=1).max().clamp_min(torch.finfo(ref.dtype).tiny)
+            rel = ((z - ref).norm(dim=1).max() / scale).item()
+            if not np.isfinite(rel):
+                worst = rel
+                break
+            worst = max(worst, rel)
+        logging.info("[RH0] task={} max_rel_drift={:.3e} (heads 0..{})".format(t, worst, t - 1))
+
+    def _rg_store_ood(self, t, feats, labels):
+        if not self.args.get("rg_ood_bank", True):
+            return
+        keep = self.args.get("rg_bank_per_task", 500)
+        if keep <= 0:
+            return
+        gen = self._rg_gen(t, t, tag=241)
+        shuffled = torch.randperm(len(labels), generator=gen)
+        classes = labels.unique()
+        classes = classes[torch.randperm(len(classes), generator=gen)]
+        groups = [shuffled[labels[shuffled] == label].tolist() for label in classes]
+        by_round = zip_longest(*groups)
+        indices = list(islice((i for group in by_round for i in group if i is not None), keep))
+        for j, z in feats.items():
+            self._rg_bank.setdefault(j, {})[t] = z[indices].half()
+        bank_bytes = sum(z.numel() * z.element_size() for tasks in self._rg_bank.values() for z in tasks.values())
+        logging.info("[RBANK] task=%d stored_per_head=%d bytes=%d", t, len(indices), bank_bytes)
+
+    # ------------------------------------------------------------ chính
+    def _retro_after_task(self):
+        if not getattr(self, "_rg_on", False):
+            return
+        t = self._cur_task
+        net = self._network
+        variants = list(self.args.get("rg_variants", ["b1", "m1"]))
+        wanted = list(dict.fromkeys(["r0", *variants]))
+        if t == 0:
+            logging.info("[RCFG] nb_tasks=%d variants=%s", self.data_manager.nb_tasks, ",".join(wanted))
+        net.eval()
+        with rng_guard(), torch.no_grad():
+            fc, bb = net.fc, net.backbone
+            n_cls = self.data_manager.get_task_size(t)
+            # (C0) thống kê task t trong không gian z_t
+            ld = self._rg_loader(self._rg_classes(t), "train")
+            z, y = R.extract_path_feats(bb, ld, self._device, [t])
+            y = y - self._known_classes
+            self._rg_stats[t] = R.HeadStats(z[t], y, n_cls, self.args.get("rg_shrink", 0.1))
+            logging.info("[RSTAT] task={} n={} bytes={}".format(t, self._rg_stats[t].n, self._rg_stats[t].nbytes()))
+            # H0
+            if t > 0:
+                self._rg_h0_check(t)
+            self._rg_h0[t] = self._rg_h0_ref(t)
+            # (C1) OOD thật của task t cho các đầu cũ
+            cur_ood = {}
+            if t > 0:
+                n_ood = self.args.get("rg_n_ood", 2000)
+                ldo = self._rg_loader(self._rg_classes(t), "train", n_max=n_ood, tag=1)
+                cur_ood, labels = R.extract_path_feats(bb, ldo, self._device, list(range(t)))
+                self._rg_store_ood(t, cur_ood, labels)
+            # (C2, C3) các biến thể
+            maps = {"r0": {j: fc.mapping_layer[j] for j in range(t + 1)}}
+            calib = {"r0": None}
+            consolidated = {}
+            for v in wanted[1:]:
+                maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated)
+            self._rg_evaluate(t, wanted, maps, calib)
+
+    # ------------------------------------------------------------ xây biến thể
+    def _rg_ood_for(self, j, t, cur_ood):
+        parts = [cur_ood[j].float()]
+        if self.args.get("rg_ood_bank", True):
+            for u, zz in self._rg_bank.get(j, {}).items():
+                if u < t:
+                    parts.append(zz.float())
+        return torch.cat(parts, 0)
+
+    def _rg_build_variant(self, v, t, cur_ood, consolidated):
+        """Trả (maps{j}, calib{j:(a,b)}). v: b1 | m1 | m1nc | m1synth."""
+        fc = self._network.fc
+        cfg = self._rg_cfg
+        maps, cal = {}, {}
+        formula = "m1" if v == "m1nc" else v
+        retrain = formula in ("m1", "m1synth")
+        use_cal = v != "m1nc"
+        new_synth = bool(self.args.get("rg_new_synth", False)) or formula == "m1synth"
+        for j in range(t + 1):
+            st = self._rg_stats[j]
+            maps[j] = fc.mapping_layer[j]
+            if retrain and (j < t or new_synth):
+                key = (formula, j)
+                if key not in consolidated:
+                    gen = self._rg_gen(t, j, tag=sum(ord(c) for c in formula))
+                    real = j < t and formula != "m1synth"
+                    if real:
+                        ood = self._rg_ood_for(j, t, cur_ood)
+                    else:
+                        n = self.args.get("rg_n_ood", 2000)
+                        ood = R.synth_outliers(st, n, gen, self.args.get("rg_synth_tau", 2.0))
+                    consolidated[key] = R.consolidate_head(fc, j, st, ood, cfg, self._device, gen, real)
+                maps[j], info = consolidated[key]
+                logging.info("[RCONS] task={} variant={} head={} acc {:.3f}->{:.3f} auc {:.3f}->{:.3f} n_ood={}".format(
+                    t, v, j, info["acc_before"], info["acc_after"],
+                    info["auc_before"], info["auc_after"], info["n_ood"]))
+            if use_cal:
+                zid, _ = st.sample(cfg["pseudo_per_class"], self._rg_gen(t, j, tag=991))
+                s_id = R.head_logits(fc, maps[j], zid.to(self._device))[:, :st.n_cls].max(1)[0].cpu().numpy()
+                s_ood = None
+                if self.args.get("rg_calib", "z") == "logistic" and j < t:
+                    zo = self._rg_ood_for(j, t, cur_ood)
+                    s_ood = R.head_logits(fc, maps[j], zo.to(self._device))[:, :st.n_cls].max(1)[0].cpu().numpy()
+                cal[j] = R.calibrate_head(s_id, s_ood, self.args.get("rg_calib", "z"))
+        return maps, (cal if use_cal else None)
+
+    # ------------------------------------------------------------ đánh giá
+    def _rg_evaluate(self, t, variants, maps, calib):
+        fc, bb = self._network.fc, self._network.backbone
+        bounds, k = [], 0
+        for u in range(t + 1):
+            sz = self.data_manager.get_task_size(u)
+            bounds.append((k, k + sz))
+            k += sz
+        task_of = np.concatenate([np.full(b - a, u) for u, (a, b) in enumerate(bounds)])
+        Z = {j: [] for j in range(t + 1)}
+        Y = []
+        bb.eval()
+        for _, x, y in self.test_loader:
+            x = x.to(self._device)
+            for j in range(t + 1):
+                f, _ = bb(x, [j])
+                Z[j].append(f.float().cpu())
+            Y.append(y)
+        Z = {j: torch.cat(v, 0) for j, v in Z.items()}
+        Y = torch.cat(Y, 0).numpy()
+        tg_task = task_of[Y]
+        last = (t == self.data_manager.nb_tasks - 1)
+        for v in variants:
+            S = []   # điểm (đã hiệu chỉnh) mỗi đầu  [N,t+1]
+            C = []   # lớp dự đoán trong đầu
+            scores = []
+            for j, (a, b) in enumerate(bounds):
+                lg = R.head_logits(fc, maps[v][j], Z[j].to(self._device)).cpu()
+                valid = b - a
+                if lg.shape[1] > valid:
+                    unused = int((lg.argmax(1) >= valid).sum())
+                    logging.info("[RINVALID] task=%d variant=%s head=%d wins=%d", t, v, j, unused)
+                mx, am = lg[:, :valid].max(1)
+                scores.append(mx.numpy())
+                if calib[v] is not None:
+                    a, b = calib[v][j]
+                    mx = a * mx + b
+                S.append(mx); C.append(am)
+            S = torch.stack(S, 1)
+            C = torch.stack(C, 1)
+            head = S.argmax(1).numpy()
+            cls_pred = np.array([bounds[head[i]][0] + int(C[i, head[i]]) for i in range(len(Y))])
+            ok_tp = head == tg_task
+            ok_all = cls_pred == Y
+            ok_wp = np.array([bounds[tg_task[i]][0] + int(C[i, tg_task[i]]) for i in range(len(Y))]) == Y
+            def fmt(mask):
+                n = max(int(mask.sum()), 1)
+                return "TP={:.2f} WP={:.2f} ALL={:.2f} n={}".format(
+                    100 * ok_tp[mask].sum() / n, 100 * ok_wp[mask].sum() / n,
+                    100 * ok_all[mask].sum() / n, int(mask.sum()))
+            allm = np.ones(len(Y), bool)
+            newm = tg_task == t
+            logging.info("[RETRO] task={} variant={} total: {} | old: {} | new: {}".format(
+                t, v, fmt(allm), fmt(~newm), fmt(newm)))
+            # AUROC mỗi đầu (điểm gốc max-logit, đơn điệu với hiệu chỉnh)
+            aucs = []
+            for j, mx in enumerate(scores):
+                pos, neg = mx[tg_task == j], mx[tg_task != j]
+                aucs.append(R._auc(pos, neg) if len(pos) and len(neg) else float("nan"))
+            logging.info("[RAUC] task={} variant={} {}".format(
+                t, v, " ".join("h{}={:.4f}".format(j, a) for j, a in enumerate(aucs))))
+            if last or self.args.get("rg_rtcm_every", False):
+                for u in range(t + 1):
+                    row = np.bincount(head[tg_task == u], minlength=t + 1)
+                    logging.info("[RTCM] task={} variant={} true={}: {}".format(
+                        t, v, u, " ".join(str(int(c)) for c in row)))

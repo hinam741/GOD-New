@@ -1,0 +1,236 @@
+"""CPU regressions for the RetroGOD pre-P0 changes."""
+
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+try:
+    from timm.models.layers.weight_init import trunc_normal_
+except ModuleNotFoundError:
+    from timm.layers import trunc_normal_
+
+    weight_init = ModuleType("timm.models.layers.weight_init")
+    weight_init.trunc_normal_ = trunc_normal_
+    sys.modules[weight_init.__name__] = weight_init
+
+from models.GOD import Learner
+from utils.retro_learner import RetroMixin
+
+
+class ProbeDataset(Dataset):
+    def __len__(self):
+        return 128
+
+    def __getitem__(self, i):
+        return 1000 + i, torch.tensor([float(i), 1.0]), 0
+
+
+class ProbeBackbone(nn.Module):
+    shift = 0.0
+
+    def forward(self, x, heads):
+        return x + self.shift, None
+
+
+class RetroP0Tests(unittest.TestCase):
+    def setUp(self):
+        self.learner = RetroMixin()
+        self.learner.args = {"seed": 1993, "batch_size": 32, "retro": True}
+        self.learner._device = "cpu"
+        self.learner._retro_init()
+
+    def test_h0_compares_original_ids_and_detects_drift(self):
+        learner = self.learner
+        learner.data_manager = SimpleNamespace(
+            get_task_size=lambda j: 1,
+            get_dataset=lambda classes, source, mode: ProbeDataset(),
+        )
+        backbone = ProbeBackbone()
+        learner._network = SimpleNamespace(backbone=backbone)
+
+        def local_loader(*args, **kwargs):
+            kwargs["num_workers"] = 0
+            return DataLoader(*args, **kwargs)
+
+        with patch("utils.retro_learner.DataLoader", side_effect=local_loader):
+            learner._cur_task = 0
+            ids, feats = learner._rg_h0_ref(0)
+            self.assertEqual(len(ids), 64)
+            self.assertGreaterEqual(int(ids.min()), 1000)
+            learner._rg_h0[0] = (ids, feats)
+            learner._cur_task = 1
+            with self.assertLogs(level="INFO") as captured:
+                learner._rg_h0_check(1)
+            self.assertIn("max_rel_drift=0.000e+00", captured.output[0])
+            backbone.shift = 1.0
+            with self.assertLogs(level="INFO") as captured:
+                learner._rg_h0_check(1)
+            drift = re.search(r"max_rel_drift=(\S+)", captured.output[0]).group(1)
+            self.assertGreater(float(drift), 1e-5)
+            learner._rg_h0[0] = (ids + 1, feats)
+            with self.assertRaisesRegex(RuntimeError, "probe IDs differ"):
+                learner._rg_h0_check(1)
+
+    def test_m1_pair_reuses_one_mapping_for_both_variant_orders(self):
+        learner = self.learner
+        learner._network = SimpleNamespace(fc=SimpleNamespace(mapping_layer=[0, 1]))
+        learner._rg_stats = {
+            j: SimpleNamespace(n_cls=1, sample=lambda count, gen: (torch.zeros(2, 1), None))
+            for j in range(2)
+        }
+
+        def train(fc, j, stats, ood, cfg, device, gen, real):
+            metrics = dict(acc_before=0, acc_after=1, auc_before=0, auc_after=1, n_ood=len(ood))
+            return torch.rand(1, generator=gen), metrics
+
+        learned = []
+        for variants in (("m1", "m1nc"), ("m1nc", "m1")):
+            cache = {}
+            with patch("utils.retro_learner.R.consolidate_head", side_effect=train) as run, \
+                 patch("utils.retro_learner.R.head_logits", return_value=torch.zeros(2, 1)):
+                result = {v: learner._rg_build_variant(v, 1, {0: torch.zeros(2, 1)}, cache)
+                          for v in variants}
+            self.assertEqual(run.call_count, 1)
+            self.assertIs(result["m1"][0][0], result["m1nc"][0][0])
+            self.assertIsNotNone(result["m1"][1])
+            self.assertIsNone(result["m1nc"][1])
+            learned.append(result["m1"][0][0])
+        self.assertTrue(torch.equal(*learned))
+
+    def test_bank_is_seeded_balanced_shared_and_optional(self):
+        learner = self.learner
+        learner.args["rg_bank_per_task"] = 7
+        labels = torch.tensor([0] * 8 + [1] * 8 + [2] * 8)
+        rows = torch.arange(len(labels), dtype=torch.float32).unsqueeze(1)
+        feats = {0: rows, 1: rows + 50}
+        with self.assertLogs(level="INFO") as captured:
+            learner._rg_store_ood(2, feats, labels)
+        self.assertIn("stored_per_head=7 bytes=28", captured.output[0])
+        chosen = learner._rg_bank[0][2].flatten().long()
+        self.assertTrue(torch.equal(chosen, learner._rg_bank[1][2].flatten().long() - 50))
+        counts = labels[chosen].bincount()
+        self.assertEqual(len(counts), 3)
+        self.assertLessEqual(int(counts.max() - counts.min()), 1)
+        learner._rg_bank.clear()
+        learner._rg_store_ood(2, feats, labels)
+        self.assertTrue(torch.equal(chosen, learner._rg_bank[0][2].flatten().long()))
+
+        rare = torch.tensor([0] * 8 + [1] * 8 + [2])
+        learner._rg_store_ood(2, {0: rows[:len(rare)]}, rare)
+        chosen = learner._rg_bank[0][2].flatten().long()
+        self.assertEqual(rare[chosen].bincount().tolist(), [3, 3, 1])
+        learner._rg_bank.clear()
+        learner.args["rg_ood_bank"] = False
+        for task in range(1, 4):
+            learner._rg_store_ood(task, feats, labels)
+        self.assertEqual(learner._rg_bank, {})
+
+    def test_retro_masks_unused_etf_classes_legacy_keeps_global_argmax(self):
+        learner = self.learner
+        learner.args["log_wp_tp"] = True
+        learner._cur_task = 9
+        learner.data_manager = SimpleNamespace(get_task_size=lambda j: 20 if j < 9 else 16, nb_tasks=10)
+        head_logits = torch.zeros(10, 1, 20)
+        head_logits[9, 0, 18] = 2.0
+        head_logits[9, 0, 3] = 1.0
+        targets = torch.tensor([183])
+        learner.test_loader = [(torch.zeros(1), torch.ones(1, 1), targets)]
+
+        class Network(nn.Module):
+            backbone = ProbeBackbone()
+            fc = None
+
+            def forward(self, inputs, task):
+                return {"logits": head_logits.reshape(1, -1)}
+
+        learner._network = Network()
+        with self.assertLogs(level="INFO") as legacy:
+            Learner._log_wp_tp(learner)
+        self.assertIn("TP=100.00 WP=100.00 ALL=0.00", legacy.output[0])
+        self.assertIn("[RLEGACY] task=9 extra_global=1 old=0 new=1", legacy.output[1])
+
+        with patch("utils.retro_learner.R.head_logits", side_effect=lambda fc, mapping, z: head_logits[mapping]):
+            with self.assertLogs(level="INFO") as retro:
+                learner._rg_evaluate(9, ["r0"], {"r0": {j: j for j in range(10)}}, {"r0": None})
+        self.assertIn("[RINVALID] task=9 variant=r0 head=9 wins=1", retro.output[0])
+        self.assertIn("TP=100.00 WP=100.00 ALL=100.00", retro.output[1])
+
+
+class RetroLogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        notebook = Path(__file__).resolve().parents[2] / "ipynb" / "fork-of-god-official.ipynb"
+        cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
+        source = next(c["source"] for c in cells if any(s.startswith("# CELL 11:") for s in c["source"]))
+        wp_definition = next(line for line in source if line.startswith("WP_RE"))
+        start = next(i for i, line in enumerate(source) if line.startswith("RT_RE"))
+        end = next(i for i, line in enumerate(source) if line.startswith("_rt_hdr = "))
+        cls.env = {"re": re}
+        exec(wp_definition + "".join(source[start:end]), cls.env)
+
+    def validate(self, lines):
+        log = "\n".join(lines)
+        return self.env["retro_log_errors"](log, self.env["RT_RE"].findall(log))[0]
+
+    def records(self):
+        variants = ("r0", "b1", "m1", "m1nc")
+        lines = ["[RCFG] nb_tasks=2 variants=" + ",".join(variants), "[RH0] task=1 max_rel_drift=0"]
+        for t in range(2):
+            suffix = (f"total: TP=100.00 WP=100.00 ALL=100.00 n={50 * (t + 1)} | "
+                      f"old: TP={100*t:.2f} WP={100*t:.2f} ALL={100*t:.2f} n={50 * t} | "
+                      "new: TP=100.00 WP=100.00 ALL=100.00 n=50")
+            lines.append(f"[WPTP] task={t} {suffix}")
+            lines.extend(f"[RETRO] task={t} variant={v} {suffix}" for v in variants)
+        return lines
+
+    def test_rejects_truncated_duplicate_and_nonfinite_logs(self):
+        lines = self.records()
+        self.assertEqual(self.validate(lines), [])
+        for broken in (lines[:-1], lines + lines[-1:], lines + lines[:1], lines[:1] + lines[2:],
+                       lines[:1] + ["[RH0] task=1 max_rel_drift=nan"] + lines[2:],
+                       lines + ["[RH0] task=1 max_rel_drift=0"]):
+            self.assertTrue(self.validate(broken), broken)
+
+    def test_legacy_extra_allowance_and_good_ablation_pairs(self):
+        lines = self.records()
+        lines[-5] = lines[-5].replace("ALL=100.00 n=100", "ALL=98.00 n=100").replace(
+            "new: TP=100.00 WP=100.00 ALL=100.00", "new: TP=100.00 WP=100.00 ALL=96.00")
+        self.assertTrue(self.validate(lines))
+        self.assertTrue(self.validate(lines + ["[RINVALID] task=1 variant=r0 head=1 wins=2"]))
+        lines.append("[RLEGACY] task=1 extra_global=2 old=0 new=2")
+        self.assertEqual(self.validate(lines), [])
+        lines[-2] = lines[-2].replace("WP=100.00", "WP=99.00", 1)
+        self.assertTrue(any("WP(m1)" in error for error in self.validate(lines)))
+
+    def test_rejects_extra_count_wrong_direction_and_bad_new_size(self):
+        lines = self.records()
+        lines[-4] = lines[-4].replace("ALL=100.00 n=100", "ALL=98.00 n=100").replace(
+            "new: TP=100.00 WP=100.00 ALL=100.00", "new: TP=100.00 WP=100.00 ALL=96.00")
+        lines.append("[RLEGACY] task=1 extra_global=2 old=0 new=2")
+        self.assertTrue(any("lệch ALL" in error for error in self.validate(lines)))
+        lines = self.records()
+        lines[-1] = lines[-1].removesuffix("n=50") + "n=9999"
+        self.assertTrue(any("cỡ mẫu" in error for error in self.validate(lines)))
+
+    def test_two_examples_at_cifar_size_exceed_parity_tolerance(self):
+        lines = ["[RCFG] nb_tasks=1 variants=r0"]
+        suffix = ("total: TP=100.00 WP=100.00 ALL=100.00 n=10000 | "
+                  "old: TP=0.00 WP=0.00 ALL=0.00 n=0 | "
+                  "new: TP=100.00 WP=100.00 ALL=100.00 n=10000")
+        lines.append(f"[WPTP] task=0 {suffix}")
+        lines.append(f"[RETRO] task=0 variant=r0 {suffix.replace('ALL=100.00', 'ALL=99.98')}")
+        self.assertTrue(any("lệch ALL" in error for error in self.validate(lines)))
+        lines[-1] = lines[-1].replace("ALL=99.98", "ALL=99.99")
+        self.assertEqual(self.validate(lines), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

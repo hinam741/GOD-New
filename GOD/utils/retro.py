@@ -1,0 +1,214 @@
+"""RetroGOD — tiện ích (C1 trong .md/RetroGOD_plan.md).
+
+Tính chất nền: sau task j, đường đặc trưng của đầu j (thân + LoRA_j + norm) đóng băng
+=> z_j(x) (768-d) không đổi. Thống kê lớp của task j trong không gian z_j lưu một lần là đúng mãi;
+ảnh task sau đi qua đường j là mẫu OOD thật cho đầu j.
+
+Mọi hàm độc lập mô hình (torch), trừ `extract_path_feats` cần backbone.
+"""
+import copy
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+
+# ----------------------------------------------------------------- đặc trưng
+@torch.no_grad()
+def extract_path_feats(backbone, loader, device, heads, max_n=None, return_ids=False):
+    """Trả đặc trưng và nhãn trên CPU, kèm ID mẫu nếu `return_ids` bật."""
+    was = backbone.training
+    backbone.eval()
+    out = {j: [] for j in heads}
+    ys, sample_ids, n = [], [], 0
+    for ids, x, y in loader:
+        x = x.to(device)
+        for j in heads:
+            f, _ = backbone(x, [j])
+            out[j].append(f.float().cpu())
+        ys.append(y.cpu())
+        if return_ids:
+            sample_ids.append(ids.cpu())
+        n += len(y)
+        if max_n is not None and n >= max_n:
+            break
+    backbone.train(was)
+    feats = {j: torch.cat(v, 0) for j, v in out.items()}
+    labels = torch.cat(ys, 0)
+    if return_ids:
+        return feats, labels, torch.cat(sample_ids, 0)
+    return feats, labels
+
+
+# ----------------------------------------------------------------- đầu j
+def head_logits(fc, mapping, z):
+    """Cùng phép tính với Multi_lora_etf.forward nhưng với `mapping` tuỳ ý (bản học lại)."""
+    x = fc.hidden_layer(z)
+    x = mapping(x)
+    x = x / torch.norm(x, p=2, dim=1, keepdim=True)
+    etf = F.normalize(fc.etf_vec.T, p=2, dim=1)
+    return F.linear(x, etf) / 0.1
+
+
+# ----------------------------------------------------------------- C0 thống kê
+class HeadStats:
+    """mean theo lớp (nhãn trong task 0..C-1) + hiệp phương sai chung đã co rút."""
+
+    def __init__(self, feats, labels, n_cls, shrink=0.1):
+        d = feats.shape[1]
+        f = feats.double()
+        gm = f.mean(0)
+        mu = torch.stack([f[labels == c].mean(0) if (labels == c).any() else gm
+                          for c in range(n_cls)])
+        res = f - mu[labels]
+        cov = res.t() @ res / max(len(f) - 1, 1)
+        cov = (1 - shrink) * cov + shrink * (cov.trace() / d) * torch.eye(d, dtype=cov.dtype)
+        cov = cov + 1e-6 * torch.eye(d, dtype=cov.dtype)
+        self.n_cls = n_cls
+        self.dim = d
+        self.n = int(len(f))
+        self.mu = mu.float()
+        self.chol = torch.linalg.cholesky(cov).float()
+
+    def sample(self, n_per_class, gen, tau=1.0):
+        """z ~ N(mu_c, tau^2 Sigma). Trả (z [C*n,d], y)."""
+        eps = torch.randn(self.n_cls, n_per_class, self.dim, generator=gen)
+        z = self.mu[:, None, :] + tau * (eps @ self.chol.t())
+        y = torch.arange(self.n_cls).repeat_interleave(n_per_class)
+        return z.reshape(-1, self.dim), y
+
+    def sample_batch(self, bs, gen, tau=1.0):
+        y = torch.randint(0, self.n_cls, (bs,), generator=gen)
+        eps = torch.randn(bs, self.dim, generator=gen)
+        return self.mu[y] + tau * (eps @ self.chol.t()), y
+
+    def nbytes(self):
+        return 4 * (self.mu.numel() + self.chol.numel())
+
+
+# ----------------------------------------------------------------- C2 học lại
+def _auc(pos, neg):
+    """AUROC (pos điểm cao hơn neg) bằng xếp hạng; không phụ thuộc sklearn."""
+    s = np.concatenate([pos, neg])
+    # xếp hạng trung bình khi hoà
+    _, inv, cnt = np.unique(s, return_inverse=True, return_counts=True)
+    csum = np.cumsum(cnt)
+    avg = (csum - (cnt - 1) / 2.0)
+    ranks = avg[inv]
+    n1, n0 = len(pos), len(neg)
+    return float((ranks[:n1].sum() - n1 * (n1 + 1) / 2.0) / (n1 * n0))
+
+
+def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True):
+    """Học lại mapping_layer[j] (chỉ lớp này). Trả (mapping mới, log dict).
+
+    ood: [N,768] float tensor (CPU) hoặc None (chỉ giữ ID). Hold-out nội bộ `val_frac` của OOD.
+    cfg: lambda_ood, lambda_reg, epochs, lr, ood_loss ('uniform'|'margin'), margin_m, val_frac, bs.
+    """
+    m0 = fc.mapping_layer[j]
+    m = copy.deepcopy(m0).to(device)
+    p0 = [p.detach().clone() for p in m.parameters()]
+    for p in m.parameters():
+        p.requires_grad = True
+    opt = torch.optim.Adam(m.parameters(), lr=cfg["lr"])
+    bs = cfg.get("bs", 256)
+
+    ood_tr = ood_va = None
+    if ood is not None and len(ood) > 0:
+        perm = torch.randperm(len(ood), generator=gen)
+        nv = int(len(ood) * cfg.get("val_frac", 0.1))
+        ood_va = ood[perm[:nv]] if nv > 0 else None
+        ood_tr = ood[perm[nv:]]
+        h_ood = fc.hidden_layer(ood_tr.to(device)).detach()
+    steps_id = int(np.ceil(stats.n_cls * cfg["pseudo_per_class"] / bs))
+    steps = max(steps_id, int(np.ceil(len(ood_tr) / bs)) if ood_tr is not None else 1)
+
+    n_cls = stats.n_cls
+
+    def score(mapping, z):
+        with torch.no_grad():
+            return head_logits(fc, mapping, z.to(device))[:, :n_cls].max(1)[0].cpu().numpy()
+
+    info = {}
+    # đo trước (pseudo-ID mới vs OOD giữ riêng)
+    zid_v, yid_v = stats.sample(max(10, cfg["pseudo_per_class"] // 4), gen)
+    def val_metrics(mapping):
+        with torch.no_grad():
+            lg = head_logits(fc, mapping, zid_v.to(device))[:, :n_cls]
+            acc = (lg.argmax(1).cpu() == yid_v).float().mean().item()
+        auc = _auc(score(mapping, zid_v), score(mapping, ood_va)) if ood_va is not None else float("nan")
+        return acc, auc
+    info["acc_before"], info["auc_before"] = val_metrics(m0)
+    margin_m = cfg.get("margin_m")
+    if margin_m is None:  # tự động: phân vị 10% điểm max-logit của pseudo-ID ở đầu gốc
+        margin_m = float(np.percentile(score(m0, zid_v), 10))
+    info["margin_m"] = margin_m
+
+    with torch.enable_grad():
+        for ep in range(cfg["epochs"]):
+            for _ in range(steps):
+                zid, yid = stats.sample_batch(bs, gen)
+                lg = head_logits(fc, m, zid.to(device))[:, :n_cls]
+                loss = F.cross_entropy(lg, yid.to(device))
+                if ood_tr is not None:
+                    idx = torch.randint(0, len(ood_tr), (bs,), generator=gen)
+                    x = m(h_ood[idx.to(device)])
+                    x = x / torch.norm(x, p=2, dim=1, keepdim=True)
+                    lo = F.linear(x, F.normalize(fc.etf_vec.T[:n_cls], p=2, dim=1)) / 0.1
+                    if cfg["ood_loss"] == "margin":
+                        l_ood = F.relu(lo.max(1)[0] - margin_m).mean()
+                    else:  # uniform: KL tới phân bố đều (đến hằng số)
+                        l_ood = -F.log_softmax(lo, 1).mean(1).mean()
+                    loss = loss + cfg["lambda_ood"] * l_ood
+                reg = sum(((p - q) ** 2).sum() for p, q in zip(m.parameters(), p0))
+                loss = loss + cfg["lambda_reg"] * reg
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+    for p in m.parameters():
+        p.requires_grad = False
+    m.eval()
+    info["acc_after"], info["auc_after"] = val_metrics(m)
+    info["n_ood"] = 0 if ood_tr is None else int(len(ood_tr))
+    return m, info
+
+
+# ----------------------------------------------------------------- C3 hiệu chỉnh
+def fit_zscore(scores):
+    s = np.asarray(scores, dtype=np.float64)
+    return float(s.mean()), float(s.std() + 1e-6)
+
+
+def fit_logistic(s_id, s_ood, iters=200):
+    """log-odds a*s+b: ID=1, OOD=0 (hồi quy logistic 2 tham số, L-BFGS)."""
+    s = torch.tensor(np.concatenate([s_id, s_ood]), dtype=torch.float64)
+    y = torch.tensor(np.concatenate([np.ones(len(s_id)), np.zeros(len(s_ood))]), dtype=torch.float64)
+    mu, sd = s.mean(), s.std() + 1e-6
+    sn = (s - mu) / sd
+    w = torch.zeros(2, dtype=torch.float64, requires_grad=True)
+    opt = torch.optim.LBFGS([w], lr=1.0, max_iter=iters)
+    def closure():
+        opt.zero_grad()
+        l = F.binary_cross_entropy_with_logits(w[0] * sn + w[1], y) + 1e-4 * (w ** 2).sum()
+        l.backward()
+        return l
+    opt.step(closure)
+    a = (w[0] / sd).item()
+    b = (w[1] - w[0] * mu / sd).item()
+    return a, b
+
+
+def calibrate_head(scores_id, scores_ood=None, mode="z"):
+    """Trả (a, b): điểm hiệu chỉnh = a*s + b.
+    z: chuẩn hoá theo pseudo-ID (mọi đầu). logistic: đầu có OOD thật dùng log-odds, đầu mới dùng z."""
+    m, d = fit_zscore(scores_id)
+    if mode == "logistic" and scores_ood is not None and len(scores_ood) > 0:
+        return fit_logistic(np.asarray(scores_id), np.asarray(scores_ood))
+    return 1.0 / d, -m / d
+
+
+# ----------------------------------------------------------------- outlier tổng hợp (NPOS rút gọn)
+def synth_outliers(stats, n, gen, tau=2.0):
+    """Mẫu từ Gaussian phồng tau lần (ngoài lớp vỏ điển hình của ID). Bản rút gọn của NPOS."""
+    z, _ = stats.sample_batch(n, gen, tau=tau)
+    return z

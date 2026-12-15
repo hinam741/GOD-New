@@ -44,6 +44,25 @@
     "ns_probe": false,
     "ns_drift_log": false,
     "ns_drift_n": 128,
-    "log_wp_tp": false
+    "log_wp_tp": false,
+
+    "retro": false,
+    "rg_variants": ["b1", "m1"],
+    "rg_n_ood": 2000,
+    "rg_bank_per_task": 500,
+    "rg_ood_bank": true,
+    "rg_shrink": 0.1,
+    "rg_lambda_ood": 1.0,
+    "rg_lambda_reg": 0.001,
+    "rg_epochs": 5,
+    "rg_lr": 0.001,
+    "rg_pseudo_per_class": 200,
+    "rg_ood_loss": "uniform",
+    "rg_margin_m": null,
+    "rg_val_frac": 0.1,
+    "rg_calib": "z",
+    "rg_new_synth": false,
+    "rg_synth_tau": 2.0,
+    "rg_rtcm_every": false
 
 }

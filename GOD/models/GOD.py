@@ -15,10 +15,11 @@ from sklearn.metrics import confusion_matrix
 from torch.utils.data import Subset
 from utils.null_space import (rng_guard, collect_cov, null_energy, design_A,
                               NullSpaceState)
+from utils.retro_learner import RetroMixin
 num_workers = 8
 
 
-class Learner(BaseLearner):
+class Learner(RetroMixin, BaseLearner):
     def __init__(self, args):
         super().__init__(args)
         self.args = args
@@ -32,6 +33,7 @@ class Learner(BaseLearner):
         self._ns_on = bool(args.get("nullsplit", False)) or self._ns_probe
         self._ns_blocks = list(range(args.get("free", 9)))  # thân chung: block < điểm chia
         self._ns_state = NullSpaceState(self._ns_blocks) if self._ns_on else None
+        self._retro_init()  # RetroGOD (khoá `retro` mặc định tắt)
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -94,6 +96,7 @@ class Learner(BaseLearner):
             result3 = self._compute_accuracy_EMA_Task(self._network, test_loader,Top=3)
             self.all_ema3.append(result3['top1_accuracy'])
             self._log_wp_tp()
+            self._retro_after_task()
         else:
             ns_plan = self._ns_prepare() if self._ns_on else None
             drift_ref = self._drift_ref() if self.args.get("ns_drift_log", False) else None
@@ -140,6 +143,7 @@ class Learner(BaseLearner):
             result3 = self._compute_accuracy_EMA_Task(self._network, test_loader,Top=3)
             self.all_ema3.append(result3['top1_accuracy'])
             self._log_wp_tp()
+            self._retro_after_task()
 
 
     # ------------------------------------------------------------------ NullSplit
@@ -262,9 +266,9 @@ class Learner(BaseLearner):
             bounds.append((k, k + sz))
             k += sz
         task_of = np.concatenate([np.full(b - a, t) for t, (a, b) in enumerate(bounds)])
-        tp = wp = al = tot = 0
         old = np.zeros(4)  # tp, wp, all, n  cho task cũ
         new = np.zeros(4)
+        extra_old = extra_new = 0
         self._network.eval()
         with rng_guard():
             for _, inputs, targets in self.test_loader:
@@ -272,10 +276,14 @@ class Learner(BaseLearner):
                     logits = self._network(inputs.to(self._device), self._cur_task)["logits"].cpu()
                 tg = targets.numpy()
                 pred = logits.argmax(1).numpy()
+                extra = pred >= k
+                extra_old += int((extra & (tg < bounds[-1][0])).sum())
+                extra_new += int((extra & (tg >= bounds[-1][0])).sum())
                 for i in range(len(tg)):
                     t_gt = task_of[tg[i]]
                     a, b = bounds[t_gt]
-                    ok_tp = task_of[pred[i]] == t_gt
+                    t_pred = self._cur_task if extra[i] else task_of[pred[i]]
+                    ok_tp = t_pred == t_gt
                     ok_wp = (int(logits[i, a:b].argmax()) + a) == tg[i]
                     ok_all = pred[i] == tg[i]
                     acc = new if t_gt == self._cur_task else old
@@ -286,6 +294,9 @@ class Learner(BaseLearner):
         tot_v = old + new
         logging.info("[WPTP] task={} total: {} | old: {} | new: {}".format(
             self._cur_task, fmt(tot_v), fmt(old), fmt(new)))
+        if extra_old or extra_new:
+            logging.info("[RLEGACY] task=%d extra_global=%d old=%d new=%d",
+                         self._cur_task, extra_old + extra_new, extra_old, extra_new)
 
     def _init_train(self, train_loader, test_loader, optimizer, scheduler):
         prog_bar = tqdm(range(self.args["init_epoch"]))
