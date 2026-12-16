@@ -14,12 +14,17 @@ from utils.null_space import rng_guard
 from utils import retro as R
 
 
+_ROUTING_SOURCE = {"m1route": "m1", "b1gate": "b1", "b1realgate": "b1real", "m1gate": "m1"}
+_GATED_VARIANTS = {"b1gate", "b1realgate", "m1gate"}
+
+
 class RetroMixin:
     # ------------------------------------------------------------ khởi tạo
     def _retro_init(self):
         a = self.args
         self._rg_on = bool(a.get("retro", False))
         self._rg_stats = {}      # j -> HeadStats
+        self._rg_real_score_stats = {}  # j -> (mean, population standard deviation + epsilon)
         self._rg_bank = {}       # j -> {t: tensor fp16 [n,768]} OOD thật của đầu j từ task t > j
         self._rg_h0 = {}         # j -> (ID ảnh test, z_j tham chiếu)
         self._rg_cfg = dict(
@@ -94,6 +99,7 @@ class RetroMixin:
         net = self._network
         variants = list(self.args.get("rg_variants", ["b1", "m1"]))
         wanted = list(dict.fromkeys(["r0", *variants]))
+        sources = dict.fromkeys(_ROUTING_SOURCE.get(v, v) for v in wanted[1:])
         if t == 0:
             logging.info("[RCFG] nb_tasks=%d variants=%s", self.data_manager.nb_tasks, ",".join(wanted))
         net.eval()
@@ -105,6 +111,9 @@ class RetroMixin:
             z, y = R.extract_path_feats(bb, ld, self._device, [t])
             y = y - self._known_classes
             self._rg_stats[t] = R.HeadStats(z[t], y, n_cls, self.args.get("rg_shrink", 0.1))
+            if "b1real" in sources and t not in self._rg_real_score_stats:
+                self._rg_real_score_stats[t] = self._rg_measure_real_scores(fc, t, z[t], n_cls)
+            del z, y
             logging.info("[RSTAT] task={} n={} bytes={}".format(t, self._rg_stats[t].n, self._rg_stats[t].nbytes()))
             # H0
             if t > 0:
@@ -121,11 +130,23 @@ class RetroMixin:
             maps = {"r0": {j: fc.mapping_layer[j] for j in range(t + 1)}}
             calib = {"r0": None}
             consolidated = {}
-            for v in wanted[1:]:
+            for v in sources:
                 maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated)
             self._rg_evaluate(t, wanted, maps, calib)
 
     # ------------------------------------------------------------ xây biến thể
+    def _rg_measure_real_scores(self, fc, j, feats, n_cls):
+        """Measure masked original-head scores on the current task's training examples."""
+        total = square_total = 0.0
+        for batch in feats.split(self._rg_cfg["bs"]):
+            logits = R.head_logits(fc, fc.mapping_layer[j], batch.to(self._device))
+            scores = logits[:, :n_cls].max(1).values.double()
+            total += scores.sum().item()
+            square_total += scores.square().sum().item()
+        mean = total / len(feats)
+        variance = max(square_total / len(feats) - mean ** 2, 0.0)
+        return mean, variance ** 0.5 + 1e-6
+
     def _rg_ood_for(self, j, t, cur_ood):
         parts = [cur_ood[j].float()]
         if self.args.get("rg_ood_bank", True):
@@ -135,7 +156,7 @@ class RetroMixin:
         return torch.cat(parts, 0)
 
     def _rg_build_variant(self, v, t, cur_ood, consolidated):
-        """Trả (maps{j}, calib{j:(a,b)}). v: b1 | m1 | m1nc | m1synth."""
+        """Trả (maps{j}, calib{j:(a,b)}). v: b1 | b1real | m1 | m1nc | m1synth."""
         fc = self._network.fc
         cfg = self._rg_cfg
         maps, cal = {}, {}
@@ -161,7 +182,10 @@ class RetroMixin:
                 logging.info("[RCONS] task={} variant={} head={} acc {:.3f}->{:.3f} auc {:.3f}->{:.3f} n_ood={}".format(
                     t, v, j, info["acc_before"], info["acc_after"],
                     info["auc_before"], info["auc_after"], info["n_ood"]))
-            if use_cal:
+            if v == "b1real":
+                mean, scale = self._rg_real_score_stats[j]
+                cal[j] = 1.0 / scale, -mean / scale
+            elif use_cal:
                 zid, _ = st.sample(cfg["pseudo_per_class"], self._rg_gen(t, j, tag=991))
                 s_id = R.head_logits(fc, maps[j], zid.to(self._device))[:, :st.n_cls].max(1)[0].cpu().numpy()
                 s_ood = None
@@ -193,25 +217,45 @@ class RetroMixin:
         Y = torch.cat(Y, 0).numpy()
         tg_task = task_of[Y]
         last = (t == self.data_manager.nb_tasks - 1)
-        for v in variants:
+        shared_sources = {_ROUTING_SOURCE[v] for v in variants if v in _ROUTING_SOURCE}
+        if shared_sources:
+            shared_sources.add("r0")
+        cached = {}
+
+        def score_heads(v):
+            if v in cached:
+                return cached[v]
             S = []   # điểm (đã hiệu chỉnh) mỗi đầu  [N,t+1]
             C = []   # lớp dự đoán trong đầu
             scores = []
+            invalid = {}
             for j, (a, b) in enumerate(bounds):
                 lg = R.head_logits(fc, maps[v][j], Z[j].to(self._device)).cpu()
                 valid = b - a
                 if lg.shape[1] > valid:
-                    unused = int((lg.argmax(1) >= valid).sum())
-                    logging.info("[RINVALID] task=%d variant=%s head=%d wins=%d", t, v, j, unused)
+                    invalid[j] = int((lg.argmax(1) >= valid).sum())
                 mx, am = lg[:, :valid].max(1)
                 scores.append(mx.numpy())
                 if calib[v] is not None:
                     a, b = calib[v][j]
                     mx = a * mx + b
                 S.append(mx); C.append(am)
-            S = torch.stack(S, 1)
-            C = torch.stack(C, 1)
-            head = S.argmax(1).numpy()
+            result = torch.stack(S, 1), torch.stack(C, 1), scores, invalid
+            if v in shared_sources:
+                cached[v] = result
+            return result
+
+        for v in variants:
+            S, C, scores, invalid = score_heads(_ROUTING_SOURCE.get(v, v))
+            for j, unused in invalid.items():
+                logging.info("[RINVALID] task=%d variant=%s head=%d wins=%d", t, v, j, unused)
+            if v in _ROUTING_SOURCE:
+                r0_scores, C, _, _ = score_heads("r0")
+            if v in _GATED_VARIANTS and t > 0:
+                r0_route = r0_scores.argmax(1)
+                head = torch.where(r0_route == t, t, S[:, :t].argmax(1)).numpy()
+            else:
+                head = S.argmax(1).numpy()
             cls_pred = np.array([bounds[head[i]][0] + int(C[i, head[i]]) for i in range(len(Y))])
             ok_tp = head == tg_task
             ok_all = cls_pred == Y

@@ -1,4 +1,4 @@
-"""CPU regressions for the RetroGOD pre-P0 changes."""
+"""CPU regressions for the RetroGOD P0 and pilot variants."""
 
 import json
 import re
@@ -162,6 +162,107 @@ class RetroP0Tests(unittest.TestCase):
                 learner._rg_evaluate(9, ["r0"], {"r0": {j: j for j in range(10)}}, {"r0": None})
         self.assertIn("[RINVALID] task=9 variant=r0 head=9 wins=1", retro.output[0])
         self.assertIn("TP=100.00 WP=100.00 ALL=100.00", retro.output[1])
+
+
+class RetroPilotTests(unittest.TestCase):
+    def setUp(self):
+        self.learner = RetroMixin()
+        self.learner.args = {"seed": 1993, "batch_size": 2, "retro": True}
+        self.learner._device = "cpu"
+        self.learner._retro_init()
+
+    def test_real_calibration_is_captured_once_from_masked_own_task_train_scores(self):
+        learner = self.learner
+        learner.args["rg_variants"] = ["b1realgate"]
+        learner._cur_task = learner._known_classes = 0
+        learner._rg_cfg["bs"] = 2
+        learner._network = nn.Module()
+        learner._network.backbone = ProbeBackbone()
+        learner._network.fc = SimpleNamespace(mapping_layer=["original"])
+        learner.data_manager = SimpleNamespace(get_task_size=lambda j: 2, nb_tasks=1)
+        feats = torch.tensor([[2., 1.], [1., 4.], [8., 2.]])
+        labels = torch.tensor([0, 1, 0])
+
+        def logits(fc, mapping, z):
+            self.assertEqual(mapping, "original")
+            self.assertLessEqual(len(z), 2)
+            return torch.cat((z, torch.full((len(z), 1), 100.)), dim=1)
+
+        extracted = [({0: feats}, labels), ({0: feats * 2}, labels)]
+        with patch.object(learner, "_rg_loader") as loader, \
+             patch.object(learner, "_rg_h0_ref"), patch.object(learner, "_rg_evaluate") as evaluate, \
+             patch("utils.retro_learner.R.extract_path_feats", side_effect=extracted), \
+             patch("utils.retro_learner.R.head_logits", side_effect=logits) as score:
+            learner._retro_after_task()
+            learner._retro_after_task()
+
+        self.assertEqual([call.args[1] for call in loader.call_args_list], ["train", "train"])
+        self.assertEqual(score.call_count, 2)
+        mean, scale = learner._rg_real_score_stats[0]
+        self.assertAlmostEqual(mean, 14 / 3)
+        expected_scale = torch.tensor([2., 4., 8.], dtype=torch.float64).std(correction=0).item() + 1e-6
+        self.assertAlmostEqual(scale, expected_scale)
+        for call in evaluate.call_args_list:
+            _, wanted, maps, calib = call.args
+            self.assertEqual(wanted, ["r0", "b1realgate"])
+            self.assertEqual(maps["b1real"], maps["r0"])
+            self.assertEqual(calib["b1real"][0], (1 / scale, -mean / scale))
+
+    def test_pilot_routes_share_source_scores_and_preserve_masked_r0_classes(self):
+        learner = self.learner
+        learner.data_manager = SimpleNamespace(get_task_size=lambda j: 2, nb_tasks=3)
+        learner._network = SimpleNamespace(backbone=ProbeBackbone(), fc=None)
+        targets = torch.tensor([0, 2, 4, 0, 4, 2])
+        learner.test_loader = [(torch.arange(6), torch.arange(6).float().unsqueeze(1), targets)]
+        r0 = torch.tensor([[3, 4, 2], [4, 3, 2], [4, 3, 2], [3, 2, 4], [1, 3, 4], [2, 4, 1]])
+        m1 = torch.tensor([[4, 3, 5], [3, 4, 5], [3, 4, 5], [5, 3, 4], [3, 5, 4], [3, 5, 4]])
+
+        def logits(fc, mapping, z):
+            variant, head = mapping
+            rows = z[:, 0].long()
+            raw = (r0 if variant == "r0" else m1)[rows, head].float()
+            first, second = (raw, raw - 1) if variant == "r0" else (raw - 1, raw)
+            return torch.stack((first, second, torch.full_like(raw, 100)), dim=1)
+
+        variants = ["r0", "b1", "m1", "b1real", "m1route", "b1gate", "b1realgate", "m1gate"]
+        original = {j: ("r0", j) for j in range(3)}
+        maps = dict(r0=original, b1=original, b1real=original, m1={j: ("m1", j) for j in range(3)})
+        calib = dict(r0=None, m1=None, b1={0: (1, 3), 1: (1, 0), 2: (1, 0)},
+                     b1real={0: (1, 0), 1: (1, 3), 2: (1, 0)})
+
+        with patch("utils.retro_learner.R.head_logits", side_effect=logits) as score:
+            with self.assertLogs(level="INFO") as captured:
+                learner._rg_evaluate(2, variants, maps, calib)
+            self.assertEqual(score.call_count, len(maps) * 3)
+
+        confusion, metrics, aucs = {}, {}, {}
+        for line in captured.output:
+            if match := re.search(r"\[RTCM\] task=2 variant=(\S+) true=(\d+): (.+)", line):
+                confusion.setdefault(match[1], []).append([int(x) for x in match[3].split()])
+            if match := re.search(r"\[RETRO\] task=2 variant=(\S+) total: TP=(\S+) WP=(\S+) ALL=(\S+)", line):
+                metrics[match[1]] = tuple(float(x) for x in match.groups()[1:])
+            if match := re.search(r"\[RAUC\] task=2 variant=(\S+) (.+)", line):
+                aucs[match[1]] = match[2]
+
+        self.assertEqual(confusion["m1route"], confusion["m1"])
+        self.assertEqual(metrics["m1route"], (metrics["m1"][0], 100., metrics["m1"][0]))
+        self.assertEqual(metrics["m1"][1:], (0., 0.))
+        for variant, source in (("m1route", "m1"), ("m1gate", "m1"), ("b1gate", "b1"),
+                                ("b1realgate", "b1real")):
+            self.assertEqual(aucs[variant], aucs[source])
+        self.assertEqual(confusion["b1gate"], [[1, 0, 1], [2, 0, 0], [1, 0, 1]])
+        self.assertEqual(confusion["b1realgate"], [[0, 1, 1], [0, 2, 0], [0, 1, 1]])
+        self.assertEqual(confusion["m1gate"], [[1, 0, 1], [0, 2, 0], [0, 1, 1]])
+        for variant in ("m1gate", "b1gate", "b1realgate"):
+            self.assertEqual([row[2] for row in confusion[variant]], [row[2] for row in confusion["r0"]])
+            self.assertEqual(metrics[variant], (metrics[variant][0], 100., metrics[variant][0]))
+
+        learner.test_loader = [(torch.zeros(1), torch.zeros(1, 1), torch.zeros(1, dtype=torch.long))]
+        with patch("utils.retro_learner.R.head_logits", side_effect=logits):
+            with self.assertLogs(level="INFO") as captured:
+                learner._rg_evaluate(0, ["r0", "m1gate"], maps, calib)
+        self.assertTrue(any("variant=m1gate total: TP=100.00 WP=100.00 ALL=100.00" in line
+                            for line in captured.output))
 
 
 class RetroLogTests(unittest.TestCase):
