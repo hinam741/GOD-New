@@ -3,7 +3,10 @@
 Gọi `_retro_after_task()` ở cuối `_train` (sau `_log_wp_tp`). Mọi bước bọc `rng_guard`
 và không ghi vào trọng số mạng => `[MODE]` của run bật retro trùng run tắt.
 """
+import hashlib
+import json
 import logging
+from time import perf_counter
 from itertools import islice, zip_longest
 
 import numpy as np
@@ -14,8 +17,13 @@ from utils.null_space import rng_guard
 from utils import retro as R
 
 
-_ROUTING_SOURCE = {"m1route": "m1", "b1gate": "b1", "b1realgate": "b1real", "m1gate": "m1"}
-_GATED_VARIANTS = {"b1gate", "b1realgate", "m1gate"}
+_ROUTING_SOURCE = {
+    "m1route": "m1", "b1gate": "b1", "b1realgate": "b1real", "m1gate": "m1",
+    "m1idgate": "m1id", "m1synthgate": "m1synth",
+}
+_GATED_VARIANTS = _ROUTING_SOURCE.keys() - {"m1route"}
+_ROUND1_REFITS = ("m1", "m1id", "m1synth")
+_ROUND1_VARIANTS = {"r0", "b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"}
 
 
 class RetroMixin:
@@ -23,6 +31,7 @@ class RetroMixin:
     def _retro_init(self):
         a = self.args
         self._rg_on = bool(a.get("retro", False))
+        self._rg_round1 = a.get("rg_round1", False)
         self._rg_stats = {}      # j -> HeadStats
         self._rg_real_score_stats = {}  # j -> (mean, population standard deviation + epsilon)
         self._rg_bank = {}       # j -> {t: tensor fp16 [n,768]} OOD thật của đầu j từ task t > j
@@ -72,6 +81,8 @@ class RetroMixin:
                 break
             worst = max(worst, rel)
         logging.info("[RH0] task={} max_rel_drift={:.3e} (heads 0..{})".format(t, worst, t - 1))
+        if self._rg_round1 and not 0 <= worst <= 1e-5:
+            raise RuntimeError(f"Round 1 H0 failed at task {t}: {worst}")
 
     def _rg_store_ood(self, t, feats, labels):
         if not self.args.get("rg_ood_bank", True):
@@ -100,9 +111,21 @@ class RetroMixin:
         variants = list(self.args.get("rg_variants", ["b1", "m1"]))
         wanted = list(dict.fromkeys(["r0", *variants]))
         sources = dict.fromkeys(_ROUTING_SOURCE.get(v, v) for v in wanted[1:])
+        if self._rg_round1 and set(wanted) != _ROUND1_VARIANTS:
+            raise ValueError("Round 1 requires all six variants")
         if t == 0:
             logging.info("[RCFG] nb_tasks=%d variants=%s", self.data_manager.nb_tasks, ",".join(wanted))
+            if self._rg_round1:
+                logging.info("[R1META] %s", json.dumps(dict(
+                    dataset=self.args["dataset"], seed=self.args["seed"],
+                    class_order=list(map(int, self.data_manager._class_order)),
+                    train_counts=np.bincount(self.data_manager._train_targets).tolist(),
+                    test_counts=np.bincount(self.data_manager._test_targets).tolist(),
+                    refit=self._rg_cfg, provenance=self.args["rg_provenance"],
+                    gpu=torch.cuda.get_device_name(self._device) if torch.device(self._device).type == "cuda" else None),
+                    sort_keys=True))
         net.eval()
+        original = self._rg_state_digest(net) if self._rg_round1 else None
         with rng_guard(), torch.no_grad():
             fc, bb = net.fc, net.backbone
             n_cls = self.data_manager.get_task_size(t)
@@ -130,9 +153,76 @@ class RetroMixin:
             maps = {"r0": {j: fc.mapping_layer[j] for j in range(t + 1)}}
             calib = {"r0": None}
             consolidated = {}
+            round1_calibration = {}
+            if self._rg_round1:
+                for j in range(t):
+                    self._rg_round1_refits(j, t, cur_ood, consolidated)
+                for j, st in self._rg_stats.items():
+                    zid, _ = st.sample(self._rg_cfg["pseudo_per_class"], self._rg_gen(t, j, tag=991))
+                    round1_calibration[j] = zid
+                bank = sum(z.numel() * z.element_size() for tasks in self._rg_bank.values() for z in tasks.values())
+                stats = sum(st.nbytes() for st in self._rg_stats.values())
+                probes = sum(z.numel() * z.element_size() for _, z in self._rg_h0.values())
+                logging.info("[R1MEM] task=%d bank_bytes=%d stats_bytes=%d probe_bytes=%d retained_bytes=%d",
+                             t, bank, stats, probes, bank + stats + probes)
             for v in sources:
-                maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated)
+                if self._rg_round1:
+                    maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated, round1_calibration)
+                    if maps[v][t] is not maps["r0"][t]:
+                        raise RuntimeError(f"Round 1 newest head changed at task {t}: {v}")
+                else:
+                    maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated)
             self._rg_evaluate(t, wanted, maps, calib)
+            if self._rg_round1:
+                if original != self._rg_state_digest(net):
+                    raise RuntimeError(f"Round 1 changed the GOD state at task {t}")
+                logging.info("[R1STATE] task=%d unchanged=1 newest_original=1 sha256=%s", t, original)
+
+    @staticmethod
+    def _rg_state_digest(net):
+        digest = hashlib.sha256()
+        for name, module in net.named_modules():
+            digest.update(f"{name}:{module.training}\n".encode())
+        for name, tensor in [*net.named_parameters(), *net.named_buffers()]:
+            digest.update(f"{name}:{tensor.shape}:{tensor.dtype}:{tensor.requires_grad}\n".encode())
+            R.update_digest(digest, tensor)
+        return digest.hexdigest()
+
+    def _rg_round1_refits(self, j, t, cur_ood, consolidated):
+        st, cfg = self._rg_stats[j], self._rg_cfg
+        pool = self._rg_ood_for(j, t, cur_ood)
+        counts = {t: len(cur_ood[j])}
+        counts.update((u, len(z)) for u, z in self._rg_bank.get(j, {}).items() if u < t)
+        if sum(counts.values()) != len(pool) or any(not j < u <= t for u in counts):
+            raise RuntimeError(f"Round 1 invalid real pool for task {t}, head {j}")
+        gen = self._rg_gen(t, j, tag=sum(map(ord, "m1")))
+        schedule = R.RefitSchedule.from_pool(len(pool), cfg["val_frac"], gen)
+        real_train, real_holdout = schedule.split(pool)
+        del pool
+        synth_gen = self._rg_gen(t, j, tag=652)
+        synthetic = R.synth_outliers(st, len(schedule.permutation), synth_gen, tau=2.0)
+        synthetic_train, synthetic_holdout = schedule.split(synthetic)
+        del synthetic
+        reference = None
+        for variant, train, holdout in (("m1", real_train, real_holdout), ("m1id", None, None),
+                                        ("m1synth", synthetic_train, synthetic_holdout)):
+            start = perf_counter()
+            result = R.consolidate_head(self._network.fc, j, st, train, cfg, self._device, gen,
+                                        schedule=schedule, diagnostic_ood=real_holdout)
+            _, info = result
+            consolidated[variant, j] = result
+            signature = tuple(info[k] for k in ("updates", "pseudo_sha256", "index_sha256"))
+            if reference is None:
+                reference = signature
+            if signature != reference:
+                raise RuntimeError(f"Round 1 refit schedules differ at task {t}, head {j}")
+            logging.info("[R1REFIT] %s", json.dumps(dict(
+                task=t, head=j, arm=variant, source_counts=counts, real_train=len(real_train),
+                real_holdout=len(real_holdout), ood_train=info["n_ood"],
+                ood_holdout=0 if holdout is None else len(holdout), updates=info["updates"],
+                pseudo_train_draws=info["pseudo_train_draws"], pseudo_val_count=info["validation_id_count"],
+                pseudo_sha256=info["pseudo_sha256"], index_sha256=info["index_sha256"],
+                refit_seconds=perf_counter() - start), sort_keys=True))
 
     # ------------------------------------------------------------ xây biến thể
     def _rg_measure_real_scores(self, fc, j, feats, n_cls):
@@ -155,21 +245,23 @@ class RetroMixin:
                     parts.append(zz.float())
         return torch.cat(parts, 0)
 
-    def _rg_build_variant(self, v, t, cur_ood, consolidated):
+    def _rg_build_variant(self, v, t, cur_ood, consolidated, round1_calibration=None):
         """Trả (maps{j}, calib{j:(a,b)}). v: b1 | b1real | m1 | m1nc | m1synth."""
         fc = self._network.fc
         cfg = self._rg_cfg
         maps, cal = {}, {}
         formula = "m1" if v == "m1nc" else v
-        retrain = formula in ("m1", "m1synth")
+        retrain = formula in _ROUND1_REFITS
         use_cal = v != "m1nc"
-        new_synth = bool(self.args.get("rg_new_synth", False)) or formula == "m1synth"
+        new_synth = not self._rg_round1 and (bool(self.args.get("rg_new_synth", False)) or formula == "m1synth")
         for j in range(t + 1):
             st = self._rg_stats[j]
             maps[j] = fc.mapping_layer[j]
             if retrain and (j < t or new_synth):
                 key = (formula, j)
                 if key not in consolidated:
+                    if self._rg_round1:
+                        raise RuntimeError(f"Missing Round 1 refit for task {t}, head {j}, arm {formula}")
                     gen = self._rg_gen(t, j, tag=sum(ord(c) for c in formula))
                     real = j < t and formula != "m1synth"
                     if real:
@@ -186,7 +278,14 @@ class RetroMixin:
                 mean, scale = self._rg_real_score_stats[j]
                 cal[j] = 1.0 / scale, -mean / scale
             elif use_cal:
-                zid, _ = st.sample(cfg["pseudo_per_class"], self._rg_gen(t, j, tag=991))
+                if round1_calibration is None:
+                    zid, _ = st.sample(cfg["pseudo_per_class"], self._rg_gen(t, j, tag=991))
+                else:
+                    zid = round1_calibration[j]
+                    digest = hashlib.sha256()
+                    R.update_digest(digest, zid)
+                    logging.info("[R1CAL] task=%d head=%d arm=%s n=%d sha256=%s",
+                                 t, j, v, len(zid), digest.hexdigest())
                 s_id = R.head_logits(fc, maps[j], zid.to(self._device))[:, :st.n_cls].max(1)[0].cpu().numpy()
                 s_ood = None
                 if self.args.get("rg_calib", "z") == "logistic" and j < t:
@@ -260,6 +359,18 @@ class RetroMixin:
             ok_tp = head == tg_task
             ok_all = cls_pred == Y
             ok_wp = np.array([bounds[tg_task[i]][0] + int(C[i, tg_task[i]]) for i in range(len(Y))]) == Y
+            if self._rg_round1:
+                if v == "r0":
+                    base_head, base_pred, base_wp = head, cls_pred, ok_wp
+                    base_classes = C
+                else:
+                    fixed_gate = np.array_equal(head == t, base_head == t)
+                    fixed_class = torch.equal(C, base_classes)
+                    fixed_wp = np.array_equal(ok_wp, base_wp)
+                    stage0 = t != 0 or np.array_equal(cls_pred, base_pred)
+                    if not all((fixed_gate, fixed_class, fixed_wp, stage0)):
+                        raise RuntimeError(f"Round 1 routing invariant failed at task {t}, variant {v}")
+                    logging.info("[R1GATE] task=%d arm=%s gate=1 classes=1 wp=1 stage0=1", t, v)
             def fmt(mask):
                 n = max(int(mask.sum()), 1)
                 return "TP={:.2f} WP={:.2f} ALL={:.2f} n={}".format(
@@ -270,12 +381,13 @@ class RetroMixin:
             logging.info("[RETRO] task={} variant={} total: {} | old: {} | new: {}".format(
                 t, v, fmt(allm), fmt(~newm), fmt(newm)))
             # AUROC mỗi đầu (điểm gốc max-logit, đơn điệu với hiệu chỉnh)
-            aucs = []
-            for j, mx in enumerate(scores):
-                pos, neg = mx[tg_task == j], mx[tg_task != j]
-                aucs.append(R._auc(pos, neg) if len(pos) and len(neg) else float("nan"))
-            logging.info("[RAUC] task={} variant={} {}".format(
-                t, v, " ".join("h{}={:.4f}".format(j, a) for j, a in enumerate(aucs))))
+            if not self._rg_round1:
+                aucs = []
+                for j, mx in enumerate(scores):
+                    pos, neg = mx[tg_task == j], mx[tg_task != j]
+                    aucs.append(R._auc(pos, neg) if len(pos) and len(neg) else float("nan"))
+                logging.info("[RAUC] task={} variant={} {}".format(
+                    t, v, " ".join("h{}={:.4f}".format(j, a) for j, a in enumerate(aucs))))
             if last or self.args.get("rg_rtcm_every", False):
                 for u in range(t + 1):
                     row = np.bincount(head[tg_task == u], minlength=t + 1)

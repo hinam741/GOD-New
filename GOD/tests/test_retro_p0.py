@@ -22,6 +22,7 @@ except ModuleNotFoundError:
     sys.modules[weight_init.__name__] = weight_init
 
 from models.GOD import Learner
+from backbone.linears import Multi_lora_etf
 from utils.retro_learner import RetroMixin
 
 
@@ -265,6 +266,67 @@ class RetroPilotTests(unittest.TestCase):
                             for line in captured.output))
 
 
+class RetroRound1Tests(unittest.TestCase):
+    def test_all_arms_share_draws_preserve_state_and_exclude_the_newest_head(self):
+        learner = RetroMixin()
+        learner.args = dict(seed=1993, batch_size=8, retro=True, rg_round1=True,
+                            rg_variants=["b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"],
+                            rg_provenance={}, dataset="cars", rg_epochs=1, rg_pseudo_per_class=4)
+        learner._device = "cpu"
+        learner._retro_init()
+        learner._rg_cfg["bs"] = 4
+        learner._network = nn.Module()
+        learner._network.backbone = ProbeBackbone()
+        learner._network.fc = Multi_lora_etf(2, 4, 8, 2)
+        learner.data_manager = SimpleNamespace(
+            get_task_size=lambda t: 2, nb_tasks=3, _class_order=list(range(6)),
+            _train_targets=[i for i in range(6) for _ in range(16)],
+            _test_targets=[i for i in range(6) for _ in range(16)],
+        )
+
+        def loader(classes, source, **kwargs):
+            labels = torch.as_tensor(list(classes)).repeat_interleave(16)
+            g = torch.Generator().manual_seed(int(labels[0]) + 123)
+            feats = torch.randn(len(labels), 4, generator=g) + labels[:, None]
+            batches = list(zip(torch.arange(len(labels)).split(8), feats.split(8), labels.split(8)))
+            return batches
+
+        with patch.object(learner, "_rg_loader", side_effect=loader):
+            for task in range(3):
+                learner._cur_task, learner._known_classes = task, 2 * task
+                learner._network.fc.add_task_layer()
+                learner._network.eval()
+                before = learner._rg_state_digest(learner._network)
+                rng = torch.get_rng_state()
+                learner.test_loader = loader(range(2 * (task + 1)), "test")
+                with self.assertLogs(level="INFO") as captured:
+                    learner._retro_after_task()
+                self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                self.assertEqual(learner._rg_state_digest(learner._network), before)
+                lines = "\n".join(captured.output)
+                self.assertIn(f"[R1STATE] task={task} unchanged=1 newest_original=1", lines)
+                self.assertEqual(len(re.findall(r"\[R1GATE\]", lines)), 5)
+                self.assertEqual(len(re.findall(r"\[RETRO\]", lines)), 6)
+                refits = [json.loads(row) for row in re.findall(r"\[R1REFIT\] (.+)", lines)]
+                self.assertEqual(len(refits), task * 3)
+                self.assertTrue(all(r["head"] < task for r in refits))
+                for head in range(task):
+                    records = {r["arm"]: r for r in refits if r["head"] == head}
+                    self.assertEqual(set(records), {"m1", "m1synth", "m1id"})
+                    for key in ("updates", "pseudo_sha256", "index_sha256", "pseudo_val_count"):
+                        self.assertEqual(len({r[key] for r in records.values()}), 1)
+                    self.assertEqual(records["m1"]["source_counts"], {
+                        str(stage): 32 for stage in range(head + 1, task + 1)
+                    })
+                    self.assertEqual(records["m1"]["ood_train"], records["m1synth"]["ood_train"])
+                    self.assertEqual(records["m1"]["ood_holdout"], records["m1synth"]["ood_holdout"])
+                    self.assertEqual(records["m1id"]["ood_train"], 0)
+                for head in range(task + 1):
+                    digests = re.findall(rf"\[R1CAL\] task={task} head={head} .*sha256=(\w+)", lines)
+                    self.assertEqual(len(digests), 4)
+                    self.assertEqual(len(set(digests)), 1)
+
+
 class RetroLogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -331,6 +393,18 @@ class RetroLogTests(unittest.TestCase):
         self.assertTrue(any("lệch ALL" in error for error in self.validate(lines)))
         lines[-1] = lines[-1].replace("ALL=99.98", "ALL=99.99")
         self.assertEqual(self.validate(lines), [])
+
+    def test_round1_requires_metadata_and_complete_arm_set(self):
+        lines = self.records()
+        incomplete = lines[:]
+        incomplete[0] = "[RCFG] nb_tasks=10 variants=r0,b1gate,b1realgate,m1synthgate,m1gate"
+        self.assertIn("six arms", self.validate(incomplete)[0])
+        self.assertEqual(self.env["round1_log_errors"]("", None, {}),
+                         ["ROUND1 requires exactly one metadata record"])
+
+    def test_round1_directional_errors_exclude_new_head(self):
+        self.assertEqual(self.env["round1_route_counts"]([[7, 2, 3], [4, 6, 5], [1, 8, 9]]),
+                         (6, 8, 9, 4, 2))
 
 
 if __name__ == "__main__":

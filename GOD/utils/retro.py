@@ -7,6 +7,8 @@ Tính chất nền: sau task j, đường đặc trưng của đầu j (thân + 
 Mọi hàm độc lập mô hình (torch), trừ `extract_path_feats` cần backbone.
 """
 import copy
+import hashlib
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -99,7 +101,35 @@ def _auc(pos, neg):
     return float((ranks[:n1].sum() - n1 * (n1 + 1) / 2.0) / (n1 * n0))
 
 
-def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True):
+@dataclass(frozen=True)
+class RefitSchedule:
+    """Replay the real arm's CPU generator from immediately after its holdout split."""
+
+    permutation: torch.Tensor
+    n_holdout: int
+    generator_state: torch.Tensor
+
+    @classmethod
+    def from_pool(cls, size, val_frac, gen):
+        return cls(torch.randperm(size, generator=gen), int(size * val_frac), gen.get_state())
+
+    @property
+    def n_train(self):
+        return len(self.permutation) - self.n_holdout
+
+    def split(self, features):
+        if len(features) != len(self.permutation):
+            raise ValueError("Refit pool size differs from the schedule")
+        return features[self.permutation[self.n_holdout:]], features[self.permutation[:self.n_holdout]]
+
+
+def update_digest(digest, tensor):
+    array = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+    digest.update(array)
+
+
+def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True, *,
+                     schedule=None, diagnostic_ood=None):
     """Học lại mapping_layer[j] (chỉ lớp này). Trả (mapping mới, log dict).
 
     ood: [N,768] float tensor (CPU) hoặc None (chỉ giữ ID). Hold-out nội bộ `val_frac` của OOD.
@@ -114,14 +144,23 @@ def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True):
     bs = cfg.get("bs", 256)
 
     ood_tr = ood_va = None
-    if ood is not None and len(ood) > 0:
+    if schedule is not None:
+        gen.set_state(schedule.generator_state)
+        ood_tr, ood_va = ood, diagnostic_ood
+        if ood_va is not None and len(ood_va) == 0:
+            ood_va = None
+        if ood_tr is not None and len(ood_tr) != schedule.n_train:
+            raise ValueError("Refit training pool size differs from the schedule")
+    elif ood is not None and len(ood) > 0:
         perm = torch.randperm(len(ood), generator=gen)
         nv = int(len(ood) * cfg.get("val_frac", 0.1))
         ood_va = ood[perm[:nv]] if nv > 0 else None
         ood_tr = ood[perm[nv:]]
+    if ood_tr is not None:
         h_ood = fc.hidden_layer(ood_tr.to(device)).detach()
+    n_draw = schedule.n_train if schedule is not None else (0 if ood_tr is None else len(ood_tr))
     steps_id = int(np.ceil(stats.n_cls * cfg["pseudo_per_class"] / bs))
-    steps = max(steps_id, int(np.ceil(len(ood_tr) / bs)) if ood_tr is not None else 1)
+    steps = max(steps_id, int(np.ceil(n_draw / bs)) if n_draw else 1)
 
     n_cls = stats.n_cls
 
@@ -132,6 +171,11 @@ def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True):
     info = {}
     # đo trước (pseudo-ID mới vs OOD giữ riêng)
     zid_v, yid_v = stats.sample(max(10, cfg["pseudo_per_class"] // 4), gen)
+    if schedule is not None:
+        draws = hashlib.sha256()
+        indices = hashlib.sha256()
+        for tensor in (schedule.permutation, zid_v, yid_v):
+            update_digest(draws, tensor)
     def val_metrics(mapping):
         with torch.no_grad():
             lg = head_logits(fc, mapping, zid_v.to(device))[:, :n_cls]
@@ -144,14 +188,21 @@ def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True):
         margin_m = float(np.percentile(score(m0, zid_v), 10))
     info["margin_m"] = margin_m
 
+    updates = 0
     with torch.enable_grad():
         for ep in range(cfg["epochs"]):
             for _ in range(steps):
                 zid, yid = stats.sample_batch(bs, gen)
                 lg = head_logits(fc, m, zid.to(device))[:, :n_cls]
                 loss = F.cross_entropy(lg, yid.to(device))
+                if n_draw:
+                    idx = torch.randint(0, n_draw, (bs,), generator=gen)
+                    if schedule is not None:
+                        update_digest(indices, idx)
+                if schedule is not None:
+                    update_digest(draws, zid)
+                    update_digest(draws, yid)
                 if ood_tr is not None:
-                    idx = torch.randint(0, len(ood_tr), (bs,), generator=gen)
                     x = m(h_ood[idx.to(device)])
                     x = x / torch.norm(x, p=2, dim=1, keepdim=True)
                     lo = F.linear(x, F.normalize(fc.etf_vec.T[:n_cls], p=2, dim=1)) / 0.1
@@ -165,11 +216,15 @@ def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True):
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
+                updates += 1
     for p in m.parameters():
         p.requires_grad = False
     m.eval()
     info["acc_after"], info["auc_after"] = val_metrics(m)
     info["n_ood"] = 0 if ood_tr is None else int(len(ood_tr))
+    if schedule is not None:
+        info.update(updates=updates, pseudo_sha256=draws.hexdigest(), index_sha256=indices.hexdigest(),
+                    validation_id_count=len(zid_v), pseudo_train_draws=updates * bs)
     return m, info
 
 
