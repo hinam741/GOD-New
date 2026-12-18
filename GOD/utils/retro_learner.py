@@ -34,8 +34,12 @@ class RetroMixin:
         self._rg_on = bool(a.get("retro", False))
         self._rg_round1 = a.get("rg_round1", False)
         self._rg_score_only = bool(a.get("rg_score_only", False))
+        self._rg_round3 = bool(a.get("rg_round3", False))
+        self._rg_task_accuracy = {} if self._rg_round3 else None
         if self._rg_score_only and not self._rg_round1:
             raise ValueError("rg_score_only requires rg_round1")
+        if self._rg_round3 and not (self._rg_on and self._rg_score_only and a["dataset"] == "cub"):
+            raise ValueError("rg_round3 requires CUB with the Round 2 arms enabled")
         self._rg_platt = {}      # j -> điểm gốc của mẫu M1 (chỉ khi rg_score_only), xoá mỗi stage
         self._rg_stats = {}      # j -> HeadStats
         self._rg_real_score_stats = {}  # j -> (mean, population standard deviation + epsilon)
@@ -406,6 +410,29 @@ class RetroMixin:
         return maps, cal
 
     # ------------------------------------------------------------ đánh giá
+    def _rg_log_task_accuracy(self, stage, variant, true_tasks, ok_all, ok_tp, last):
+        by_stage = self._rg_task_accuracy.setdefault(variant, [])
+        if len(by_stage) != stage:
+            raise RuntimeError(f"Round 3 task accuracy stage out of order: {variant} at {stage}")
+        per_task = []
+        for task in range(stage + 1):
+            mask = true_tasks == task
+            n = int(mask.sum())
+            if n == 0:
+                raise RuntimeError(f"Round 3 task {task} has no test samples at stage {stage}")
+            correct = int(ok_all[mask].sum())
+            routed = int(ok_tp[mask].sum())
+            per_task.append(np.around(np.array([correct, routed]) * 100 / n, decimals=2))
+            logging.info("[RTASK] stage=%d arm=%s true=%d correct=%d routed=%d n=%d",
+                         stage, variant, task, correct, routed, n)
+        by_stage.append(per_task)
+        if last:
+            # Match trainer.py: the peak includes the final stage, and the newest task is excluded.
+            forgetting = np.mean([np.max([row[task] for row in by_stage[task:]], axis=0) - per_task[task]
+                                  for task in range(stage)], axis=0)
+            logging.info("[RFORGET] arm=%s tasks=%d all_pp=%.6f tp_pp=%.6f",
+                         variant, stage, *forgetting)
+
     def _rg_evaluate(self, t, variants, maps, calib):
         fc, bb = self._network.fc, self._network.backbone
         bounds, k = [], 0
@@ -495,6 +522,8 @@ class RetroMixin:
             newm = tg_task == t
             logging.info("[RETRO] task={} variant={} total: {} | old: {} | new: {}".format(
                 t, v, fmt(allm), fmt(~newm), fmt(newm)))
+            if self._rg_round3:
+                self._rg_log_task_accuracy(t, v, tg_task, ok_all, ok_tp, last)
             # AUROC mỗi đầu (điểm gốc max-logit, đơn điệu với hiệu chỉnh)
             if not self._rg_round1:
                 aucs = []
