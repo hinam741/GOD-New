@@ -1,6 +1,7 @@
 """CPU regressions for the RetroGOD P0 and pilot variants."""
 
 import json
+import random
 import re
 import sys
 import unittest
@@ -8,6 +9,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
@@ -325,6 +327,183 @@ class RetroRound1Tests(unittest.TestCase):
                     digests = re.findall(rf"\[R1CAL\] task={task} head={head} .*sha256=(\w+)", lines)
                     self.assertEqual(len(digests), 4)
                     self.assertEqual(len(set(digests)), 1)
+
+
+def _round_run(score_only, variants=None, tweak=None):
+    """Run the three-task Round 1/2 fixture; returns (log text, learner)."""
+    torch.manual_seed(5)
+    np.random.seed(5)
+    random.seed(5)
+    learner = RetroMixin()
+    arms = ["b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"] + (["plattgate"] if score_only else [])
+    learner.args = dict(seed=1993, batch_size=8, retro=True, rg_round1=True, rg_score_only=score_only,
+                        rg_variants=variants or arms, rg_provenance={}, dataset="cars", rg_epochs=1,
+                        rg_pseudo_per_class=4)
+    learner._device = "cpu"
+    learner._retro_init()
+    learner._rg_cfg["bs"] = 4
+    learner._network = nn.Module()
+    learner._network.backbone = ProbeBackbone()
+    learner._network.fc = Multi_lora_etf(2, 4, 8, 2)
+    learner.data_manager = SimpleNamespace(
+        get_task_size=lambda t: 2, nb_tasks=3, _class_order=list(range(6)),
+        _train_targets=[i for i in range(6) for _ in range(16)],
+        _test_targets=[i for i in range(6) for _ in range(16)])
+
+    def loader(classes, source, **kwargs):
+        labels = torch.as_tensor(list(classes)).repeat_interleave(16)
+        g = torch.Generator().manual_seed(int(labels[0]) + 123)
+        feats = torch.randn(len(labels), 4, generator=g) + labels[:, None]
+        return list(zip(torch.arange(len(labels)).split(8), feats.split(8), labels.split(8)))
+
+    out = []
+    with patch.object(learner, "_rg_loader", side_effect=loader):
+        for task in range(3):
+            learner._cur_task, learner._known_classes = task, 2 * task
+            learner._network.fc.add_task_layer()
+            learner._network.eval()
+            before = learner._rg_state_digest(learner._network)
+            rng = torch.get_rng_state()
+            learner.test_loader = loader(range(2 * (task + 1)), "test")
+            with unittest.TestCase().assertLogs(level="INFO") as captured:
+                learner._retro_after_task()
+            assert torch.equal(rng, torch.get_rng_state())
+            assert learner._rg_state_digest(learner._network) == before
+            out.extend(captured.output)
+    return "\n".join(out), learner
+
+
+def _strip_time(line):
+    return re.sub(r'"refit_seconds": [0-9.eE+-]+', '"refit_seconds": 0', line)
+
+
+class RetroRound2Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base_log, _ = _round_run(False)
+        cls.log, cls.learner = _round_run(True)
+
+    def test_logged_records_satisfy_the_notebook_validator_contract(self):
+        RetroLogTests.setUpClass()
+        env = RetroLogTests.env
+        platt = [json.loads(r) for r in re.findall(r"\[R2PLATT\] (.+)", self.log)]
+        self.assertTrue(platt)
+        for record in platt:
+            self.assertEqual(set(record), set(env["R2PLATT_KEYS"]))
+            self.assertGreaterEqual(record["grad_norm"], 0)
+            self.assertGreater(record["n_holdout"], 0)
+        # the real logger prefix (assertLogs adds "INFO:root:") must not defeat the line patterns
+        prefixed = "\n".join("2026-12-18 10:00:00,000 [retro_learner.py] => " + line.split(":root:", 1)[-1]
+                             for line in self.log.splitlines() if "[R2ROUTE]" in line or "[R2PAIR]" in line)
+        self.assertEqual(len(env["R2ROUTE_RE"].findall(prefixed)), 2)
+        self.assertEqual(len(env["R2PAIR_RE"].findall(prefixed)), 3)
+        self.assertEqual(len(re.findall(r"\[R2ROUTE\]", prefixed)), 2)
+
+    def test_flags_are_validated(self):
+        with self.assertRaisesRegex(ValueError, "requires rg_round1"):
+            learner = RetroMixin()
+            learner.args = {"seed": 1, "retro": True, "rg_score_only": True}
+            learner._retro_init()
+        with self.assertRaises(ValueError):       # plattgate without rg_score_only
+            _round_run(False, ["b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate", "plattgate"])
+        with self.assertRaisesRegex(ValueError, "seven"):
+            _round_run(True, ["b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"])
+
+    def test_platt_fits_use_m1_signature_and_no_extra_calibration_records(self):
+        platt = [json.loads(r) for r in re.findall(r"\[R2PLATT\] (.+)", self.log)]
+        self.assertEqual([(r["task"], r["head"]) for r in platt], [(1, 0), (2, 0), (2, 1)])
+        refits = {(r["task"], r["head"]): r for r in
+                  (json.loads(x) for x in re.findall(r"\[R1REFIT\] (.+)", self.log)) if r["arm"] == "m1"}
+        for r in platt:
+            m1 = refits[r["task"], r["head"]]
+            for key in ("updates", "pseudo_sha256", "index_sha256"):
+                self.assertEqual(r[key], m1[key])
+            self.assertEqual(r["real_train_sha256_m1"], r["real_train_sha256_fit"])
+            self.assertEqual(r["n_pos"], r["n_neg"])
+            self.assertEqual(r["n_pos"], m1["updates"] * 4)
+            self.assertLess(r["grad_norm"], 1e-10)
+            self.assertGreater(r["alpha"], 0)
+            self.assertAlmostEqual(r["a"], r["alpha"] * r["a_b1"])
+            self.assertAlmostEqual(r["b"], r["alpha"] * r["b_b1"] + r["beta"])
+            self.assertIn("auc_before", r)
+            self.assertIn("ties_after_f32", r)
+        # B1-gate coefficient is reused: R1CAL count per head is unchanged (b1, m1, m1id, m1synth)
+        for task in range(3):
+            for head in range(task + 1):
+                self.assertEqual(len(re.findall(rf"\[R1CAL\] task={task} head={head} ", self.log)), 4)
+        self.assertEqual(len(re.findall(r"\[R1GATE\]", self.log)), 6 * 3)
+        self.assertEqual(len(re.findall(r"\[RETRO\]", self.log)), 7 * 3)
+        self.assertEqual(len(re.findall(r"\[R2PAIR\]", self.log)), 3)
+        self.assertEqual(len(re.findall(r"\[R2ROUTE\]", self.log)), 2)
+
+    def test_disabled_flow_matches_enabled_flow_for_shared_arms(self):
+        def shared(log):
+            keep = []
+            for line in log.splitlines():
+                if re.search(r"\[(R1REFIT|R1CAL|RETRO|R1GATE|R1STATE|RTCM|R1MEM)\]", line) and "plattgate" not in line:
+                    keep.append(_strip_time(line))
+            return keep
+        self.assertEqual(shared(self.base_log), shared(self.log))
+        self.assertNotIn("R2PLATT", self.base_log)
+        self.assertNotIn("score_only", self.base_log)
+        self.assertIn("score_only", self.log)
+
+    def test_stage0_and_stage1_match_r0(self):
+        rows = {}
+        for m in re.finditer(r"\[RETRO\] task=([01]) variant=(\S+) (total: .+)", self.log):
+            rows.setdefault(m[1], {})[m[2]] = m[3]
+        for task in ("0", "1"):
+            self.assertEqual(rows[task]["plattgate"], rows[task]["r0"])
+
+
+class RetroPlattRoutingTests(unittest.TestCase):
+    """Fixture where pooled direct (a, b) coefficients must change routing; ties pick the first head."""
+
+    def run_eval(self, platt_calib, r0_scores=None):
+        learner = RetroMixin()
+        learner.args = {"seed": 1993, "batch_size": 2, "retro": True}
+        learner._device = "cpu"
+        learner._retro_init()
+        learner.data_manager = SimpleNamespace(get_task_size=lambda j: 2, nb_tasks=3)
+        learner._network = SimpleNamespace(backbone=ProbeBackbone(), fc=None)
+        targets = torch.tensor([0, 2, 4, 0])
+        learner.test_loader = [(torch.arange(4), torch.arange(4).float().unsqueeze(1), targets)]
+        raw = r0_scores if r0_scores is not None else torch.tensor([[3., 3., 1.], [4., 3., 2.], [4., 3., 2.], [1., 3., 4.]])
+
+        def logits(fc, mapping, z):
+            rows = z[:, 0].long()
+            col = raw[rows, mapping]
+            return torch.stack((col, col - 1, torch.full_like(col, 100)), dim=1)
+
+        variants = ["r0", "b1gate", "m1gate", "plattgate"]
+        maps = {k: {j: j for j in range(3)} for k in ("r0", "b1", "m1", "platt")}
+        calib = dict(r0=None, m1=None, b1={j: (1.0, 0.0) for j in range(3)}, platt=platt_calib)
+        with patch("utils.retro_learner.R.head_logits", side_effect=logits):
+            with self.assertLogs(level="INFO") as captured:
+                learner._rg_evaluate(2, variants, maps, calib)
+        rows = {}
+        for line in captured.output:
+            if m := re.search(r"\[RTCM\] task=2 variant=plattgate true=(\d+): (.+)", line):
+                rows[int(m[1])] = [int(x) for x in m[2].split()]
+        return rows, "\n".join(captured.output)
+
+    def test_direct_affine_changes_routing_and_ties_take_first_head(self):
+        flat = {0: (1.0, 0.0), 1: (1.0, 0.0), 2: (1.0, 0.0)}
+        base, _ = self.run_eval(flat)
+        # image 0: heads 0 and 1 tie at 3 -> first head (0); image 3 gates to the new head (2)
+        self.assertEqual(base[0][0], 1)
+        boosted = {0: (1.0, 0.0), 1: (1.0, 5.0), 2: (1.0, 0.0)}
+        moved, log = self.run_eval(boosted)
+        self.assertEqual(moved[0][1], 1)
+        self.assertNotEqual(base[0], moved[0])
+        self.assertEqual(sum(row[2] for row in moved.values()), sum(row[2] for row in base.values()))
+        self.assertIn("[R2PAIR] task=2", log)
+        self.assertRegex(log, r"\[R2ROUTE\] task=2 arm=plattgate old_gated=\d+ old_head_differs_from_b1gate=[1-9]")
+
+    def test_newest_head_coefficients_do_not_change_predictions(self):
+        a, _ = self.run_eval({0: (1.0, 0.0), 1: (1.0, 5.0), 2: (1.0, 0.0)})
+        b, _ = self.run_eval({0: (1.0, 0.0), 1: (1.0, 5.0), 2: (50.0, -123.0)})
+        self.assertEqual(a, b)
 
 
 class RetroLogTests(unittest.TestCase):

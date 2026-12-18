@@ -228,6 +228,183 @@ def consolidate_head(fc, j, stats, ood, cfg, device, gen, ood_is_real=True, *,
     return m, info
 
 
+# ----------------------------------------------------------------- Round 2: phát lại mẫu M1
+def replay_refit_draws(stats, schedule, cfg, score_fn, gen=None):
+    """Replay the exact CPU draws the real M1 refit consumed in `consolidate_head`.
+
+    Order after `schedule.generator_state`: one `stats.sample` (validation pseudo-IDs), then per step
+    one `sample_batch` and one `randint`. Each pseudo-ID batch is passed to `score_fn` (batch -> 1-D scores)
+    and dropped, so only scalar scores are retained. Returns those scores, negative indices and the same
+    `updates`, `pseudo_sha256`, `index_sha256` that `consolidate_head` reports. Touches no model state
+    and uses its own generator unless `gen` is given.
+    """
+    gen = torch.Generator() if gen is None else gen
+    gen.set_state(schedule.generator_state)
+    bs = cfg.get("bs", 256)
+    n_draw = schedule.n_train
+    if n_draw <= 0:
+        raise ValueError("Replay requires a non-empty real training pool")
+    steps = max(int(np.ceil(stats.n_cls * cfg["pseudo_per_class"] / bs)), int(np.ceil(n_draw / bs)))
+    val_z, val_y = stats.sample(max(10, cfg["pseudo_per_class"] // 4), gen)
+    draws, indices = hashlib.sha256(), hashlib.sha256()
+    for tensor in (schedule.permutation, val_z, val_y):
+        update_digest(draws, tensor)
+    scores, picks = [], []
+    for _ in range(cfg["epochs"] * steps):
+        zid, yid = stats.sample_batch(bs, gen)
+        idx = torch.randint(0, n_draw, (bs,), generator=gen)
+        update_digest(indices, idx)
+        update_digest(draws, zid)
+        update_digest(draws, yid)
+        scores.append(np.asarray(score_fn(zid), dtype=np.float64).reshape(-1))
+        picks.append(idx)
+    return dict(validation_z=val_z, validation_y=val_y, pseudo_scores=np.concatenate(scores),
+                indices=torch.cat(picks, 0), updates=len(picks),
+                pseudo_sha256=draws.hexdigest(), index_sha256=indices.hexdigest())
+
+
+def tensor_sha256(tensor):
+    digest = hashlib.sha256()
+    update_digest(digest, tensor)
+    return digest.hexdigest()
+
+
+# ----------------------------------------------------------------- Round 2: affine dương theo đầu
+PLATT_LAMBDA = 1e-4     # λ_aff, khoá trước khi xem kết quả (score-only plan mục 4.3)
+PLATT_ALPHA_MIN = 1e-3
+PLATT_TOL = 1e-10
+PLATT_MAX_ITER = 100
+
+
+def _softplus(v):
+    return np.logaddexp(0.0, v)
+
+
+def _sigmoid(v):
+    return 0.5 * (1.0 + np.tanh(0.5 * v))
+
+
+def platt_objective(alpha, beta, z_pos, z_neg, lam=PLATT_LAMBDA):
+    """½ E_P ζ(-(αz+β)) + ½ E_N ζ(αz+β) + λ[(α-1)² + β²], float64."""
+    return (0.5 * _softplus(-(alpha * z_pos + beta)).mean() + 0.5 * _softplus(alpha * z_neg + beta).mean()
+            + lam * ((alpha - 1.0) ** 2 + beta ** 2))
+
+
+def _platt_grad_hess(alpha, beta, z_pos, z_neg, lam):
+    up, un = alpha * z_pos + beta, alpha * z_neg + beta
+    gp, gn = -_sigmoid(-up), _sigmoid(un)          # dζ/du cho từng phía
+    wp, wn = _sigmoid(up) * _sigmoid(-up), _sigmoid(un) * _sigmoid(-un)
+    g = np.array([0.5 * (gp * z_pos).mean() + 0.5 * (gn * z_neg).mean() + 2 * lam * (alpha - 1.0),
+                  0.5 * gp.mean() + 0.5 * gn.mean() + 2 * lam * beta])
+    h = np.array([[0.5 * (wp * z_pos ** 2).mean() + 0.5 * (wn * z_neg ** 2).mean() + 2 * lam,
+                   0.5 * (wp * z_pos).mean() + 0.5 * (wn * z_neg).mean()],
+                  [0.5 * (wp * z_pos).mean() + 0.5 * (wn * z_neg).mean(),
+                   0.5 * wp.mean() + 0.5 * wn.mean() + 2 * lam]])
+    return g, h
+
+
+def _newton_free(z_pos, z_neg, lam, tol, max_iter):
+    """Newton có lùi bước từ (1, 0) cho bài toán không ràng buộc."""
+    x = np.array([1.0, 0.0])
+    f = platt_objective(x[0], x[1], z_pos, z_neg, lam)
+    for it in range(max_iter + 1):
+        g, h = _platt_grad_hess(x[0], x[1], z_pos, z_neg, lam)
+        residual = float(np.abs(g).max())
+        if residual < tol:
+            return x, it, residual
+        if it == max_iter:
+            break
+        step = -np.linalg.solve(h, g)
+        slope = float(g @ step)
+        t, accepted = 1.0, False
+        for _ in range(60):
+            cand = x + t * step
+            fc_ = platt_objective(cand[0], cand[1], z_pos, z_neg, lam)
+            if np.isfinite(fc_) and fc_ <= f + 1e-4 * t * slope + 1e-15 * (1.0 + abs(f)):
+                x, f, accepted = cand, fc_, True
+                break
+            t *= 0.5
+        if not accepted:
+            raise RuntimeError("Platt Newton line search failed")
+    raise RuntimeError(f"Platt Newton did not converge in {max_iter} iterations (residual {residual:.3e})")
+
+
+def _newton_beta(alpha, z_pos, z_neg, lam, tol, max_iter):
+    """Tối ưu β với α cố định (lồi chặt một chiều)."""
+    beta = 0.0
+    f = platt_objective(alpha, beta, z_pos, z_neg, lam)
+    for it in range(max_iter + 1):
+        g, h = _platt_grad_hess(alpha, beta, z_pos, z_neg, lam)
+        if abs(g[1]) < tol:
+            return beta, it, g
+        if it == max_iter:
+            break
+        step = -g[1] / h[1, 1]
+        t, accepted = 1.0, False
+        for _ in range(60):
+            cand = beta + t * step
+            fc_ = platt_objective(alpha, cand, z_pos, z_neg, lam)
+            if np.isfinite(fc_) and fc_ <= f + 1e-4 * t * g[1] * step + 1e-15 * (1.0 + abs(f)):
+                beta, f, accepted = cand, fc_, True
+                break
+            t *= 0.5
+        if not accepted:
+            raise RuntimeError("Platt boundary line search failed")
+    raise RuntimeError(f"Platt boundary solve did not converge in {max_iter} iterations")
+
+
+def fit_platt_affine(z_pos, z_neg, lam=PLATT_LAMBDA, alpha_min=PLATT_ALPHA_MIN, tol=PLATT_TOL,
+                     max_iter=PLATT_MAX_ITER):
+    """Balanced logistic affine u = αz + β with α >= alpha_min, prior toward (1, 0).
+
+    Raises on non-finite input, line-search failure or non-convergence; never falls back silently.
+    The iteration budget `max_iter` is shared by the boundary check and the interior Newton solve.
+    Returns dict(alpha, beta, iterations, grad_norm (projected KKT residual, < tol), boundary).
+    """
+    zp = np.asarray(z_pos, dtype=np.float64).reshape(-1)
+    zn = np.asarray(z_neg, dtype=np.float64).reshape(-1)
+    if len(zp) == 0 or len(zn) == 0:
+        raise ValueError("Platt fit requires positive and negative samples")
+    if not (np.isfinite(zp).all() and np.isfinite(zn).all()):
+        raise ValueError("Platt fit received non-finite scores")
+    if not lam > 0:
+        raise ValueError("lam must be positive")
+    # Biên dưới được quyết định riêng: tối ưu β tại α_min, nếu ∂L/∂α >= 0 thì đó là nghiệm.
+    beta, iters, g = _newton_beta(float(alpha_min), zp, zn, lam, tol, max_iter)
+    if g[0] >= 0:
+        alpha, boundary = float(alpha_min), 1
+        residual = abs(float(g[1]))            # phần dư KKT đã chiếu: max(|g_β|, max(-g_α, 0)) với g_α >= 0
+    else:
+        (alpha, beta), extra, residual = _newton_free(zp, zn, lam, tol, max_iter - iters)
+        iters += extra
+        boundary = 0
+        if not alpha > alpha_min:
+            raise RuntimeError(f"Platt interior solution violates the bound (alpha={alpha:.3e})")
+    if not residual < tol:
+        raise RuntimeError(f"Platt residual {residual:.3e} is not below {tol:.1e}")
+    return dict(alpha=float(alpha), beta=float(beta), iterations=int(iters), grad_norm=float(residual),
+                boundary=boundary)
+
+
+def evaluator_scores(raw, a, b):
+    """The evaluator's arithmetic: float32 raw max-logits, then `a * x + b` in float32 (as in `score_heads`)."""
+    x = torch.as_tensor(np.asarray(raw, dtype=np.float32))
+    return (a * x + b).numpy()
+
+
+def count_ties(values):
+    """Number of values merged by equality (n - number of distinct values)."""
+    v = np.asarray(values).reshape(-1)
+    return int(len(v) - len(np.unique(v)))
+
+
+def balanced_logloss(u_pos, u_neg):
+    """½ mean ζ(-u) trên pseudo-ID + ½ mean ζ(u) trên negative, float64."""
+    up = np.asarray(u_pos, dtype=np.float64)
+    un = np.asarray(u_neg, dtype=np.float64)
+    return float(0.5 * _softplus(-up).mean() + 0.5 * _softplus(un).mean())
+
+
 # ----------------------------------------------------------------- C3 hiệu chỉnh
 def fit_zscore(scores):
     s = np.asarray(scores, dtype=np.float64)

@@ -19,11 +19,12 @@ from utils import retro as R
 
 _ROUTING_SOURCE = {
     "m1route": "m1", "b1gate": "b1", "b1realgate": "b1real", "m1gate": "m1",
-    "m1idgate": "m1id", "m1synthgate": "m1synth",
+    "m1idgate": "m1id", "m1synthgate": "m1synth", "plattgate": "platt",
 }
 _GATED_VARIANTS = _ROUTING_SOURCE.keys() - {"m1route"}
 _ROUND1_REFITS = ("m1", "m1id", "m1synth")
 _ROUND1_VARIANTS = {"r0", "b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"}
+_ROUND2_VARIANTS = _ROUND1_VARIANTS | {"plattgate"}
 
 
 class RetroMixin:
@@ -32,6 +33,10 @@ class RetroMixin:
         a = self.args
         self._rg_on = bool(a.get("retro", False))
         self._rg_round1 = a.get("rg_round1", False)
+        self._rg_score_only = bool(a.get("rg_score_only", False))
+        if self._rg_score_only and not self._rg_round1:
+            raise ValueError("rg_score_only requires rg_round1")
+        self._rg_platt = {}      # j -> điểm gốc của mẫu M1 (chỉ khi rg_score_only), xoá mỗi stage
         self._rg_stats = {}      # j -> HeadStats
         self._rg_real_score_stats = {}  # j -> (mean, population standard deviation + epsilon)
         self._rg_bank = {}       # j -> {t: tensor fp16 [n,768]} OOD thật của đầu j từ task t > j
@@ -111,18 +116,28 @@ class RetroMixin:
         variants = list(self.args.get("rg_variants", ["b1", "m1"]))
         wanted = list(dict.fromkeys(["r0", *variants]))
         sources = dict.fromkeys(_ROUTING_SOURCE.get(v, v) for v in wanted[1:])
-        if self._rg_round1 and set(wanted) != _ROUND1_VARIANTS:
+        if "plattgate" in wanted and not self._rg_score_only:
+            raise ValueError("plattgate requires rg_score_only")
+        if self._rg_score_only:
+            if set(wanted) != _ROUND2_VARIANTS:
+                raise ValueError("Round 2 requires all seven variants")
+        elif self._rg_round1 and set(wanted) != _ROUND1_VARIANTS:
             raise ValueError("Round 1 requires all six variants")
         if t == 0:
             logging.info("[RCFG] nb_tasks=%d variants=%s", self.data_manager.nb_tasks, ",".join(wanted))
             if self._rg_round1:
+                meta_extra = {}
+                if self._rg_score_only:
+                    meta_extra["score_only"] = dict(platt_lambda=R.PLATT_LAMBDA, alpha_min=R.PLATT_ALPHA_MIN,
+                                                    tol=R.PLATT_TOL, max_iter=R.PLATT_MAX_ITER)
                 logging.info("[R1META] %s", json.dumps(dict(
                     dataset=self.args["dataset"], seed=self.args["seed"],
                     class_order=list(map(int, self.data_manager._class_order)),
                     train_counts=np.bincount(self.data_manager._train_targets).tolist(),
                     test_counts=np.bincount(self.data_manager._test_targets).tolist(),
                     refit=self._rg_cfg, provenance=self.args["rg_provenance"],
-                    gpu=torch.cuda.get_device_name(self._device) if torch.device(self._device).type == "cuda" else None),
+                    gpu=torch.cuda.get_device_name(self._device) if torch.device(self._device).type == "cuda" else None,
+                    **meta_extra),
                     sort_keys=True))
         net.eval()
         original = self._rg_state_digest(net) if self._rg_round1 else None
@@ -154,6 +169,7 @@ class RetroMixin:
             calib = {"r0": None}
             consolidated = {}
             round1_calibration = {}
+            self._rg_platt = {}
             if self._rg_round1:
                 for j in range(t):
                     self._rg_round1_refits(j, t, cur_ood, consolidated)
@@ -165,11 +181,16 @@ class RetroMixin:
                 probes = sum(z.numel() * z.element_size() for _, z in self._rg_h0.values())
                 logging.info("[R1MEM] task=%d bank_bytes=%d stats_bytes=%d probe_bytes=%d retained_bytes=%d",
                              t, bank, stats, probes, bank + stats + probes)
-            for v in sources:
-                if self._rg_round1:
+            for v in [*(u for u in sources if u != "platt"), *(u for u in sources if u == "platt")]:
+                if v == "platt":      # sau B1: dùng lại nguyên hệ số B1 đã tính, không ước lượng lại
+                    maps[v], calib[v] = self._rg_build_platt(t, calib["b1"])
+                    if maps[v][t] is not maps["r0"][t]:
+                        raise RuntimeError(f"Round 1 newest head changed at task {t}: {v}")
+                elif self._rg_round1:
                     maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated, round1_calibration)
                     if maps[v][t] is not maps["r0"][t]:
                         raise RuntimeError(f"Round 1 newest head changed at task {t}: {v}")
+
                 else:
                     maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated)
             self._rg_evaluate(t, wanted, maps, calib)
@@ -199,6 +220,7 @@ class RetroMixin:
         schedule = R.RefitSchedule.from_pool(len(pool), cfg["val_frac"], gen)
         real_train, real_holdout = schedule.split(pool)
         del pool
+        train_digest_m1 = R.tensor_sha256(real_train) if self._rg_score_only else None
         synth_gen = self._rg_gen(t, j, tag=652)
         synthetic = R.synth_outliers(st, len(schedule.permutation), synth_gen, tau=2.0)
         synthetic_train, synthetic_holdout = schedule.split(synthetic)
@@ -223,6 +245,39 @@ class RetroMixin:
                 pseudo_train_draws=info["pseudo_train_draws"], pseudo_val_count=info["validation_id_count"],
                 pseudo_sha256=info["pseudo_sha256"], index_sha256=info["index_sha256"],
                 refit_seconds=perf_counter() - start), sort_keys=True))
+        if self._rg_score_only:
+            self._rg_platt_capture(j, t, st, schedule, real_train, real_holdout, reference, train_digest_m1)
+
+    def _rg_orig_scores(self, j, z, n_cls):
+        """Max-logit of the ORIGINAL head j on the valid ETF columns, float64 numpy."""
+        fc = self._network.fc
+        out = []
+        for batch in z.split(self._rg_cfg["bs"]):
+            lg = R.head_logits(fc, fc.mapping_layer[j], batch.to(self._device))[:, :n_cls]
+            out.append(lg.max(1)[0].double().cpu().numpy())
+        return np.concatenate(out)
+
+    def _rg_platt_capture(self, j, t, st, schedule, real_train, real_holdout, reference, train_digest_m1):
+        """Replay M1's draws and keep only the original-head scores (1-D); no refit-time accounting."""
+        start = perf_counter()
+        n_cls, bs = st.n_cls, self._rg_cfg["bs"]
+        fc = self._network.fc
+        replay = R.replay_refit_draws(
+            st, schedule, self._rg_cfg,
+            lambda zid: R.head_logits(fc, fc.mapping_layer[j], zid.to(self._device))[:, :n_cls].max(1)[0].double().cpu().numpy())
+        if (replay["updates"], replay["pseudo_sha256"], replay["index_sha256"]) != reference:
+            raise RuntimeError(f"Round 2 replay differs from M1 at task {t}, head {j}")
+        train_digest_fit = R.tensor_sha256(real_train)
+        if train_digest_fit != train_digest_m1:
+            raise RuntimeError(f"Round 2 real_train changed between M1 and fit at task {t}, head {j}")
+        train_scores = self._rg_orig_scores(j, real_train, n_cls)
+        self._rg_platt[j] = dict(
+            pos=replay["pseudo_scores"], neg=train_scores[replay["indices"].numpy()],
+            val_pos=self._rg_orig_scores(j, replay["validation_z"], n_cls),
+            val_neg=self._rg_orig_scores(j, real_holdout, n_cls) if len(real_holdout) else np.empty(0),
+            updates=replay["updates"], pseudo_sha256=replay["pseudo_sha256"],
+            index_sha256=replay["index_sha256"], train_sha256_m1=train_digest_m1,
+            train_sha256_fit=train_digest_fit, score_seconds=perf_counter() - start)
 
     # ------------------------------------------------------------ xây biến thể
     def _rg_measure_real_scores(self, fc, j, feats, n_cls):
@@ -247,6 +302,8 @@ class RetroMixin:
 
     def _rg_build_variant(self, v, t, cur_ood, consolidated, round1_calibration=None):
         """Trả (maps{j}, calib{j:(a,b)}). v: b1 | b1real | m1 | m1nc | m1synth."""
+        if v == "platt":
+            raise RuntimeError("plattgate is built by _rg_build_platt after B1")
         fc = self._network.fc
         cfg = self._rg_cfg
         maps, cal = {}, {}
@@ -293,6 +350,60 @@ class RetroMixin:
                     s_ood = R.head_logits(fc, maps[j], zo.to(self._device))[:, :st.n_cls].max(1)[0].cpu().numpy()
                 cal[j] = R.calibrate_head(s_id, s_ood, self.args.get("rg_calib", "z"))
         return maps, (cal if use_cal else None)
+
+    def _rg_build_platt(self, t, b1_calib):
+        """Original mappings; per-old-head positive affine on B1-scored max-logits, no further z-score.
+
+        `b1_calib` is the B1-gate arm's own {j: (a, b)}, reused as is."""
+        if not (self._rg_round1 and self._rg_score_only) or b1_calib is None:
+            raise RuntimeError("plattgate requires rg_round1, rg_score_only and the B1 coefficients")
+        fc, maps, cal = self._network.fc, {}, {}
+        for j in range(t + 1):
+            maps[j] = fc.mapping_layer[j]
+            a1, b1 = b1_calib[j]
+            if j == t:      # đầu mới nhất: chỗ trống B1, không tham gia argmax đầu cũ
+                cal[j] = (a1, b1)
+                continue
+            d = self._rg_platt[j]
+            zp, zn = a1 * d["pos"] + b1, a1 * d["neg"] + b1
+            start = perf_counter()
+            fit = R.fit_platt_affine(zp, zn)
+            fit_seconds = perf_counter() - start
+            alpha, beta = fit["alpha"], fit["beta"]
+            cal[j] = (alpha * a1, alpha * b1 + beta)
+            zv, zh = a1 * d["val_pos"] + b1, a1 * d["val_neg"] + b1
+            uv, uh = alpha * zv + beta, alpha * zh + beta
+            if not len(zh) or not len(zv):
+                raise RuntimeError(f"Round 2 requires a non-empty holdout and validation set at task {t}, head {j}")
+            same_ranks = len(np.unique(np.concatenate([zv, zh]))) == len(np.unique(np.concatenate([uv, uh])))
+            auc_before, auc_after = R._auc(zv, zh), R._auc(uv, uh)
+            if same_ranks and abs(auc_before - auc_after) > 1e-12:
+                raise RuntimeError(f"Platt changed holdout AUROC without new ties at task {t}, head {j}")
+            # ties exactly as the evaluator produces them: float32 raw scores, composed coefficients
+            raw_v, raw_h = d["val_pos"], d["val_neg"]
+            b1_f32 = np.concatenate([R.evaluator_scores(raw_v, a1, b1), R.evaluator_scores(raw_h, a1, b1)])
+            pl_v, pl_h = R.evaluator_scores(raw_v, *cal[j]), R.evaluator_scores(raw_h, *cal[j])
+            diag = dict(
+                auc_before=auc_before, auc_after=auc_after,
+                auc_after_f32=R._auc(pl_v.astype(np.float64), pl_h.astype(np.float64)),
+                ties_raw=R.count_ties(np.concatenate([raw_v, raw_h]).astype(np.float32)),
+                ties_before_f64=R.count_ties(np.concatenate([zv, zh])),
+                ties_after_f64=R.count_ties(np.concatenate([uv, uh])),
+                ties_before_f32=R.count_ties(b1_f32),
+                ties_after_f32=R.count_ties(np.concatenate([pl_v, pl_h])),
+                logloss_holdout_before=R.balanced_logloss(zv, zh),
+                logloss_holdout_after=R.balanced_logloss(uv, uh))
+            logging.info("[R2PLATT] %s", json.dumps(dict(
+                task=t, head=j, alpha=alpha, beta=beta, a_b1=a1, b_b1=b1, a=cal[j][0], b=cal[j][1],
+                iterations=fit["iterations"], grad_norm=fit["grad_norm"], boundary=fit["boundary"],
+                n_pos=len(zp), n_neg=len(zn), n_val_pos=len(zv), n_holdout=len(zh),
+                fit_seconds=fit_seconds, score_seconds=d["score_seconds"], updates=d["updates"],
+                pseudo_sha256=d["pseudo_sha256"], index_sha256=d["index_sha256"],
+                real_train_sha256_m1=d["train_sha256_m1"], real_train_sha256_fit=d["train_sha256_fit"],
+                logloss_train_before=R.balanced_logloss(zp, zn),
+                logloss_train_after=R.balanced_logloss(alpha * zp + beta, alpha * zn + beta),
+                **diag), sort_keys=True))
+        return maps, cal
 
     # ------------------------------------------------------------ đánh giá
     def _rg_evaluate(self, t, variants, maps, calib):
@@ -344,6 +455,7 @@ class RetroMixin:
                 cached[v] = result
             return result
 
+        chosen = {}
         for v in variants:
             S, C, scores, invalid = score_heads(_ROUTING_SOURCE.get(v, v))
             for j, unused in invalid.items():
@@ -358,6 +470,7 @@ class RetroMixin:
             cls_pred = np.array([bounds[head[i]][0] + int(C[i, head[i]]) for i in range(len(Y))])
             ok_tp = head == tg_task
             ok_all = cls_pred == Y
+            chosen[v] = (head, ok_all)
             ok_wp = np.array([bounds[tg_task[i]][0] + int(C[i, tg_task[i]]) for i in range(len(Y))]) == Y
             if self._rg_round1:
                 if v == "r0":
@@ -370,6 +483,8 @@ class RetroMixin:
                     stage0 = t != 0 or np.array_equal(cls_pred, base_pred)
                     if not all((fixed_gate, fixed_class, fixed_wp, stage0)):
                         raise RuntimeError(f"Round 1 routing invariant failed at task {t}, variant {v}")
+                    if v == "plattgate" and t <= 1 and not np.array_equal(cls_pred, base_pred):
+                        raise RuntimeError(f"Round 2 plattgate differs from R0 at task {t}")
                     logging.info("[R1GATE] task=%d arm=%s gate=1 classes=1 wp=1 stage0=1", t, v)
             def fmt(mask):
                 n = max(int(mask.sum()), 1)
@@ -393,3 +508,13 @@ class RetroMixin:
                     row = np.bincount(head[tg_task == u], minlength=t + 1)
                     logging.info("[RTCM] task={} variant={} true={}: {}".format(
                         t, v, u, " ".join(str(int(c)) for c in row)))
+        if "plattgate" in chosen:
+            head, ok_p = chosen["plattgate"]
+            old = chosen["r0"][0] != t
+            if t > 0:
+                diff = int((head[old] != chosen["b1gate"][0][old]).sum())
+                logging.info("[R2ROUTE] task=%d arm=plattgate old_gated=%d old_head_differs_from_b1gate=%d zero_diff_warning=%d",
+                             t, int(old.sum()), diff, int(diff == 0 and t >= 2))
+            ok_m = chosen["m1gate"][1]
+            logging.info("[R2PAIR] task=%d plattgate_only=%d m1gate_only=%d", t,
+                         int((ok_p & ~ok_m).sum()), int((~ok_p & ok_m).sum()))

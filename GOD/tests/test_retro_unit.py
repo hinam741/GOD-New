@@ -105,4 +105,100 @@ for negatives, budget in ((synth_train, 21), (None, 0)):
     assert any(not torch.equal(a, b) for a, b in zip(real.parameters(), alt.parameters()))
 assert all(torch.equal(a, b) for a, b in zip(small_fc.parameters(), original))
 print("Round 1 optimizer, RNG, split and matched arms OK")
+# ---- Round 2 score-only (plattgate): solver, replay, z-score trap ----
+import torch.nn.functional as _F
+
+# 1) z-score after a positive affine equals (s - m)/(sigma + eps/a), not B1's (s - m)/(sigma + eps)
+_s = np.random.RandomState(5).randn(400) * 1e-3 + 2.0
+_m, _d = R.fit_zscore(_s)
+_a, _b = 7.0, -3.0
+_m2, _d2 = R.fit_zscore(_a * _s + _b)
+assert abs((_m2 - (_a * _m + _b))) < 1e-9
+assert abs(_d2 - (_a * (_d - 1e-6) + 1e-6)) < 1e-12          # std scales by a, eps does not
+_z_after = (_a * _s + _b - _m2) / _d2
+_z_formula = (_s - _m) / ((_d - 1e-6) + 1e-6 / _a)
+assert np.abs(_z_after - _z_formula).max() < 1e-9
+assert np.abs(_z_after - (_s - _m) / _d).max() > 1e-4         # small scale: not rounding noise
+print("z-score after affine trap OK")
+
+# 2) solver vs an independent autograd minimisation of the objective
+def _autograd_min(zp, zn, lam=R.PLATT_LAMBDA, fix_alpha=None):
+    zp_t, zn_t = torch.tensor(zp, dtype=torch.float64), torch.tensor(zn, dtype=torch.float64)
+    w = torch.tensor([1.0 if fix_alpha is None else fix_alpha, 0.0], dtype=torch.float64, requires_grad=True)
+    def objective():
+        a, b = (w[0] if fix_alpha is None else torch.tensor(fix_alpha, dtype=torch.float64)), w[1]
+        return (0.5 * _F.softplus(-(a * zp_t + b)).mean() + 0.5 * _F.softplus(a * zn_t + b).mean()
+                + lam * ((a - 1) ** 2 + b ** 2))
+    opt = torch.optim.LBFGS([w], lr=1.0, max_iter=500, tolerance_grad=1e-13, tolerance_change=1e-16,
+                            line_search_fn="strong_wolfe")
+    def closure():
+        opt.zero_grad(); l = objective(); l.backward(); return l
+    opt.step(closure)
+    opt.zero_grad(); l = objective(); l.backward()
+    return w.detach().numpy().copy(), w.grad.numpy().copy()
+
+_rs = np.random.RandomState(20261218)
+for _d_ in (2.0, 4.0, 6.0):
+    _zp, _zn = _rs.randn(2000), _rs.randn(2000) - _d_
+    _fit = R.fit_platt_affine(_zp, _zn)
+    _ref, _ = _autograd_min(_zp, _zn)
+    assert _fit["boundary"] == 0 and _fit["grad_norm"] < 1e-10 and _fit["iterations"] <= 100
+    assert abs(_fit["alpha"] - _ref[0]) < 1e-6 and abs(_fit["beta"] - _ref[1]) < 1e-6, (_d_, _fit, _ref)
+# constant scores and perfectly separated scores converge to finite interior solutions
+_c = R.fit_platt_affine(np.full(20, 3.0), np.full(20, 3.0))
+assert _c["boundary"] == 0 and np.isfinite([_c["alpha"], _c["beta"]]).all() and _c["grad_norm"] < 1e-10
+_sep = R.fit_platt_affine(np.arange(10.) + 100, np.arange(10.))
+_ref, _ = _autograd_min(np.arange(10.) + 100, np.arange(10.))
+assert abs(_sep["alpha"] - _ref[0]) < 1e-6 and _sep["boundary"] == 0
+# inverted scores hit the lower bound; KKT: dL/dalpha >= 0 and dL/dbeta = 0 at alpha_min
+_zp, _zn = _rs.randn(500), _rs.randn(500) + 30
+_inv = R.fit_platt_affine(_zp, _zn)
+assert _inv["boundary"] == 1 and _inv["alpha"] == R.PLATT_ALPHA_MIN and _inv["grad_norm"] < 1e-10
+_ref_b, _grad = _autograd_min(_zp, _zn, fix_alpha=R.PLATT_ALPHA_MIN)
+assert abs(_inv["beta"] - _ref_b[1]) < 1e-6
+_g_alpha = R._platt_grad_hess(_inv["alpha"], _inv["beta"], _zp, _zn, R.PLATT_LAMBDA)[0][0]
+assert _g_alpha >= 0
+for _bad in (np.array([np.nan, 1.0]), np.array([np.inf, 1.0])):
+    for _args in ((_bad, np.ones(3)), (np.ones(3), _bad)):
+        try:
+            R.fit_platt_affine(*_args); raise AssertionError("non-finite accepted")
+        except ValueError:
+            pass
+try:
+    R.fit_platt_affine(np.arange(10.) + 100, np.arange(10.), max_iter=1); raise AssertionError("no error")
+except RuntimeError:
+    pass
+# 3) duplicating one side keeps the balanced solution
+_zp, _zn = _rs.randn(300), _rs.randn(300) - 2.5
+_one = R.fit_platt_affine(_zp, _zn)
+_dup = R.fit_platt_affine(np.tile(_zp, 3), _zn)
+assert abs(_one["alpha"] - _dup["alpha"]) < 1e-9 and abs(_one["beta"] - _dup["beta"]) < 1e-9
+print("Platt solver OK")
+
+# 4/8) replay signature equals M1's and leaves the M1 mapping untouched; scores only are retained
+_gen = torch.Generator().manual_seed(77)
+_sched = R.RefitSchedule.from_pool(len(small_ood), small_cfg["val_frac"], _gen)
+_tr, _ho = _sched.split(small_ood)
+_before_params = [p.detach().clone() for p in small_fc.parameters()]
+_m_a, _info_a = R.consolidate_head(small_fc, 0, small_stats, _tr, small_cfg, "cpu", _gen,
+                                   schedule=_sched, diagnostic_ood=_ho)
+_state_after_m1 = _gen.get_state().clone()
+_seen = []
+_rep = R.replay_refit_draws(small_stats, _sched, small_cfg,
+                            lambda z: (_seen.append(z.shape), z.sum(1).double().numpy())[1])
+assert (_rep["updates"], _rep["pseudo_sha256"], _rep["index_sha256"]) == \
+    (_info_a["updates"], _info_a["pseudo_sha256"], _info_a["index_sha256"])
+assert _rep["pseudo_scores"].shape == (_info_a["pseudo_train_draws"],) and "pseudo_z" not in _rep
+assert torch.equal(_gen.get_state(), _state_after_m1)               # replay used its own generator
+_m_b, _ = R.consolidate_head(small_fc, 0, small_stats, _tr, small_cfg, "cpu", torch.Generator().manual_seed(77),
+                             schedule=_sched, diagnostic_ood=_ho)
+assert all(torch.equal(a, b) for a, b in zip(_m_a.parameters(), _m_b.parameters()))
+assert all(torch.equal(a, b) for a, b in zip(small_fc.parameters(), _before_params))
+print("Round 2 replay OK")
+# 5) tie diagnostics use the evaluator's float32 arithmetic, not a single float64 -> float32 cast
+_x = np.array([0.9, 0.9], dtype=np.float32); _x[1] = np.nextafter(_x[0], np.float32(1.0))
+_ev = R.evaluator_scores(_x, 100.0, -90.0)
+_cast = (100.0 * _x.astype(np.float64) - 90.0).astype(np.float32)
+assert R.count_ties(_x) == 0 and R.count_ties(_ev) == 1 and R.count_ties(_cast) == 0, (_ev, _cast)
+print("evaluator-arithmetic ties OK")
 print("T4 PASS")
