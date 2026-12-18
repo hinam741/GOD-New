@@ -20,11 +20,19 @@ from utils import retro as R
 _ROUTING_SOURCE = {
     "m1route": "m1", "b1gate": "b1", "b1realgate": "b1real", "m1gate": "m1",
     "m1idgate": "m1id", "m1synthgate": "m1synth", "plattgate": "platt",
+    "m1ncgate": "m1nc", "curgate": "cur", "pastgate": "past",     # 4B (.md/RetroGOD_4B_draft.md)
 }
 _GATED_VARIANTS = _ROUTING_SOURCE.keys() - {"m1route"}
 _ROUND1_REFITS = ("m1", "m1id", "m1synth")
 _ROUND1_VARIANTS = {"r0", "b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"}
 _ROUND2_VARIANTS = _ROUND1_VARIANTS | {"plattgate"}
+# 4B: exact arm sets per mode; the Round 1/2 sets above are never widened.
+_STAGE4B_EXTRA = {"e1": frozenset({"m1ncgate"}), "e2": frozenset({"curgate", "pastgate"}),
+                  "e1e2": frozenset({"m1ncgate", "curgate", "pastgate"})}
+_STAGE4B_ARMS = frozenset().union(*_STAGE4B_EXTRA.values())
+_STAGE4B_REFITS = ("cur", "past")
+_E2_BUDGET, _E2_HOLDOUT, _E2_TRAIN = 500, 50, 450
+_STAGE4B_NAMES = _STAGE4B_ARMS | frozenset(_STAGE4B_REFITS)   # public arm names and internal refit sources
 
 
 class RetroMixin:
@@ -35,15 +43,31 @@ class RetroMixin:
         self._rg_round1 = a.get("rg_round1", False)
         self._rg_score_only = bool(a.get("rg_score_only", False))
         self._rg_round3 = bool(a.get("rg_round3", False))
-        self._rg_task_accuracy = {} if self._rg_round3 else None
+        self._rg_stage4b = a.get("rg_stage4b") or None
+        self._rg_task_accuracy = {} if (self._rg_round3 or self._rg_stage4b) else None
         if self._rg_score_only and not self._rg_round1:
             raise ValueError("rg_score_only requires rg_round1")
+        if self._rg_stage4b is not None:
+            if self._rg_stage4b not in _STAGE4B_EXTRA:
+                raise ValueError(f"rg_stage4b must be one of {sorted(_STAGE4B_EXTRA)}, got {self._rg_stage4b!r}")
+            if not (self._rg_on and self._rg_round1):
+                raise ValueError("rg_stage4b requires retro and rg_round1")
+            if self._rg_score_only or self._rg_round3:
+                raise ValueError("rg_stage4b cannot be combined with rg_score_only or rg_round3")
+        self._rg_e1 = self._rg_stage4b in ("e1", "e1e2")
+        self._rg_e2 = self._rg_stage4b in ("e2", "e1e2")
+        if self._rg_e2 and not (a.get("rg_ood_bank", True) and a.get("rg_bank_per_task", 500) == _E2_BUDGET
+                                and a.get("rg_val_frac", 0.1) == 0.1):
+            raise ValueError("E2 requires the OOD bank with 500 samples per task and rg_val_frac 0.1")
         if self._rg_round3 and not (self._rg_on and self._rg_score_only and a["dataset"] == "cub"):
             raise ValueError("rg_round3 requires CUB with the Round 2 arms enabled")
         self._rg_platt = {}      # j -> điểm gốc của mẫu M1 (chỉ khi rg_score_only), xoá mỗi stage
         self._rg_stats = {}      # j -> HeadStats
         self._rg_real_score_stats = {}  # j -> (mean, population standard deviation + epsilon)
         self._rg_bank = {}       # j -> {t: tensor fp16 [n,768]} OOD thật của đầu j từ task t > j
+        self._rg_bank_ids = {}   # E2: u -> khoá (u, i) int64 theo thứ tự hàng bank; chỉ để kiểm tra, không thuộc bộ nhớ phương pháp
+        self._rg_bank_labels = {}  # E2: u -> nhãn lớp theo thứ tự hàng bank (chỉ để báo độ phủ)
+        self._rg_e2_pairs = {}   # (t, j) -> {"compared": bool, "reason": str|None}, xoá mỗi stage
         self._rg_h0 = {}         # j -> (ID ảnh test, z_j tham chiếu)
         self._rg_cfg = dict(
             lambda_ood=a.get("rg_lambda_ood", 1.0), lambda_reg=a.get("rg_lambda_reg", 1e-3),
@@ -93,7 +117,7 @@ class RetroMixin:
         if self._rg_round1 and not 0 <= worst <= 1e-5:
             raise RuntimeError(f"Round 1 H0 failed at task {t}: {worst}")
 
-    def _rg_store_ood(self, t, feats, labels):
+    def _rg_store_ood(self, t, feats, labels, ids=None):
         if not self.args.get("rg_ood_bank", True):
             return
         keep = self.args.get("rg_bank_per_task", 500)
@@ -108,6 +132,10 @@ class RetroMixin:
         indices = list(islice((i for group in by_round for i in group if i is not None), keep))
         for j, z in feats.items():
             self._rg_bank.setdefault(j, {})[t] = z[indices].half()
+        if ids is not None and self._rg_e2:
+            rows = torch.as_tensor(indices, dtype=torch.long)
+            self._rg_bank_ids[t] = (torch.as_tensor(ids).long()[rows] + (int(t) << 40)).clone()
+            self._rg_bank_labels[t] = torch.as_tensor(labels).long()[rows].clone()
         bank_bytes = sum(z.numel() * z.element_size() for tasks in self._rg_bank.values() for z in tasks.values())
         logging.info("[RBANK] task=%d stored_per_head=%d bytes=%d", t, len(indices), bank_bytes)
 
@@ -115,22 +143,33 @@ class RetroMixin:
     def _retro_after_task(self):
         if not getattr(self, "_rg_on", False):
             return
-        t = self._cur_task
-        net = self._network
         variants = list(self.args.get("rg_variants", ["b1", "m1"]))
         wanted = list(dict.fromkeys(["r0", *variants]))
+        if not self._rg_stage4b and _STAGE4B_NAMES & set(wanted):      # reject before any model or data access
+            raise ValueError(f"4B arms {sorted(_STAGE4B_NAMES & set(wanted))} require rg_stage4b with rg_round1")
+        t = self._cur_task
+        net = self._network
         sources = dict.fromkeys(_ROUTING_SOURCE.get(v, v) for v in wanted[1:])
         if "plattgate" in wanted and not self._rg_score_only:
             raise ValueError("plattgate requires rg_score_only")
         if self._rg_score_only:
             if set(wanted) != _ROUND2_VARIANTS:
                 raise ValueError("Round 2 requires all seven variants")
+        elif self._rg_stage4b:
+            required = _ROUND1_VARIANTS | _STAGE4B_EXTRA[self._rg_stage4b]
+            if set(wanted) != required or len(variants) != len(set(variants)):
+                raise ValueError(f"Stage 4B mode {self._rg_stage4b} requires exactly the arms {sorted(required)}")
         elif self._rg_round1 and set(wanted) != _ROUND1_VARIANTS:
             raise ValueError("Round 1 requires all six variants")
         if t == 0:
             logging.info("[RCFG] nb_tasks=%d variants=%s", self.data_manager.nb_tasks, ",".join(wanted))
             if self._rg_round1:
                 meta_extra = {}
+                if self._rg_stage4b:
+                    meta_extra["stage4b"] = dict(mode=self._rg_stage4b, arms=sorted(_STAGE4B_EXTRA[self._rg_stage4b]),
+                                                 budget=_E2_BUDGET if self._rg_e2 else None,
+                                                 train=_E2_TRAIN if self._rg_e2 else None,
+                                                 holdout=_E2_HOLDOUT if self._rg_e2 else None)
                 if self._rg_score_only:
                     meta_extra["score_only"] = dict(platt_lambda=R.PLATT_LAMBDA, alpha_min=R.PLATT_ALPHA_MIN,
                                                     tol=R.PLATT_TOL, max_iter=R.PLATT_MAX_ITER)
@@ -166,8 +205,13 @@ class RetroMixin:
             if t > 0:
                 n_ood = self.args.get("rg_n_ood", 2000)
                 ldo = self._rg_loader(self._rg_classes(t), "train", n_max=n_ood, tag=1)
-                cur_ood, labels = R.extract_path_feats(bb, ldo, self._device, list(range(t)))
-                self._rg_store_ood(t, cur_ood, labels)
+                if self._rg_e2:
+                    cur_ood, labels, cur_ids = R.extract_path_feats(bb, ldo, self._device, list(range(t)),
+                                                                    return_ids=True)
+                    self._rg_store_ood(t, cur_ood, labels, ids=cur_ids)
+                else:
+                    cur_ood, labels = R.extract_path_feats(bb, ldo, self._device, list(range(t)))
+                    self._rg_store_ood(t, cur_ood, labels)
             # (C2, C3) các biến thể
             maps = {"r0": {j: fc.mapping_layer[j] for j in range(t + 1)}}
             calib = {"r0": None}
@@ -177,6 +221,10 @@ class RetroMixin:
             if self._rg_round1:
                 for j in range(t):
                     self._rg_round1_refits(j, t, cur_ood, consolidated)
+                self._rg_e2_pairs = {}
+                if self._rg_e2:
+                    for j in range(t):
+                        self._rg_e2_refits(j, t, consolidated)
                 for j, st in self._rg_stats.items():
                     zid, _ = st.sample(self._rg_cfg["pseudo_per_class"], self._rg_gen(t, j, tag=991))
                     round1_calibration[j] = zid
@@ -185,6 +233,10 @@ class RetroMixin:
                 probes = sum(z.numel() * z.element_size() for _, z in self._rg_h0.values())
                 logging.info("[R1MEM] task=%d bank_bytes=%d stats_bytes=%d probe_bytes=%d retained_bytes=%d",
                              t, bank, stats, probes, bank + stats + probes)
+                if self._rg_e2:     # provenance is verification-only: reported apart from the method's retained memory
+                    nbytes = lambda store: sum(x.numel() * x.element_size() for x in store.values())
+                    logging.info("[R4PROV] task=%d id_bytes=%d label_bytes=%d", t,
+                                 nbytes(self._rg_bank_ids), nbytes(self._rg_bank_labels))
             for v in [*(u for u in sources if u != "platt"), *(u for u in sources if u == "platt")]:
                 if v == "platt":      # sau B1: dùng lại nguyên hệ số B1 đã tính, không ước lượng lại
                     maps[v], calib[v] = self._rg_build_platt(t, calib["b1"])
@@ -197,6 +249,8 @@ class RetroMixin:
 
                 else:
                     maps[v], calib[v] = self._rg_build_variant(v, t, cur_ood, consolidated)
+            if self._rg_stage4b:
+                self._rg_log_r4map(t, maps, consolidated)
             self._rg_evaluate(t, wanted, maps, calib)
             if self._rg_round1:
                 if original != self._rg_state_digest(net):
@@ -251,6 +305,129 @@ class RetroMixin:
                 refit_seconds=perf_counter() - start), sort_keys=True))
         if self._rg_score_only:
             self._rg_platt_capture(j, t, st, schedule, real_train, real_holdout, reference, train_digest_m1)
+
+    # ------------------------------------------------------------ 4B / E2: nguồn negative
+    @staticmethod
+    def _rg_past_quota(tasks, budget):
+        """floor(budget / k) mỗi task nguồn; phần dư cộng thêm 1 cho các task gần nhất."""
+        base, extra = divmod(budget, len(tasks))
+        nearest = sorted(tasks, reverse=True)[:extra]
+        return {u: base + (u in nearest) for u in tasks}
+
+    @staticmethod
+    def _rg_mapping_digest(mapping):
+        digest = hashlib.sha256()
+        for name, tensor in sorted(mapping.state_dict().items()):
+            digest.update(f"{name}:{tuple(tensor.shape)}:{tensor.dtype}\n".encode())
+            R.update_digest(digest, tensor)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _rg_count_by(tags):
+        """{str(tag): số hàng} theo thứ tự tag tăng dần."""
+        keys, counts = torch.unique(tags, return_counts=True)
+        return {str(int(k)): int(c) for k, c in zip(keys, counts)}
+
+    def _rg_e2_refits(self, j, t, consolidated):
+        """E2: hai refit khớp ngân sách 500 (450/50) cho đầu j, hoặc dùng lại object M1 (phương án chung)."""
+        st, cfg = self._rg_stats[j], self._rg_cfg
+        cur = self._rg_bank.get(j, {}).get(t)
+        if cur is None or t not in self._rg_bank_ids:
+            raise RuntimeError(f"Stage 4B bank rows or sample keys missing for task {t}, head {j}")
+        sources = {u: z for u, z in sorted(self._rg_bank[j].items()) if j < u < t}
+        expected = t - 1 - j
+        if len(sources) != expected or any(u not in self._rg_bank_ids for u in sources):
+            raise RuntimeError(f"Stage 4B bank is missing source tasks for task {t}, head {j}")
+        counts = {u: len(z) for u, z in sources.items()}
+        n_past, n_cur = sum(counts.values()), len(cur)
+        reason = "empty" if n_past == 0 else "short" if min(n_cur, n_past) < _E2_BUDGET else None
+        compared = reason is None
+        sizes = [self.data_manager.get_task_size(u) for u in sources]
+        classes_bank = len({int(c) for u in sources for c in self._rg_bank_labels[u].unique()})
+        logging.info("[R4POOL] %s", json.dumps(dict(
+            task=t, head=j, current=n_cur, bank_counts={str(u): n for u, n in counts.items()},
+            sources_present=len(sources), sources_expected=expected, classes_bank=classes_bank,
+            classes_total=int(sum(sizes)), compared=compared, reason=reason), sort_keys=True))
+        self._rg_e2_pairs[t, j] = dict(compared=compared, reason=reason)
+        if not compared:
+            consolidated["cur", j] = consolidated["past", j] = consolidated["m1", j]
+            return
+        quota = self._rg_past_quota(list(sources), _E2_BUDGET)
+        if any(counts[u] < quota[u] for u in sources):
+            raise RuntimeError(f"Stage 4B source task too small for its quota at task {t}, head {j}: {counts} {quota}")
+        pools = {}
+        cur_rows = slice(0, _E2_BUDGET)
+        pools["cur"] = dict(
+            z=cur[cur_rows].float(), key=self._rg_bank_ids[t][cur_rows], lab=self._rg_bank_labels[t][cur_rows],
+            lag=torch.zeros(_E2_BUDGET, dtype=torch.long), raw=cur.dtype)
+        pools["past"] = dict(
+            z=torch.cat([sources[u][:quota[u]].float() for u in sources], 0),
+            key=torch.cat([self._rg_bank_ids[u][:quota[u]] for u in sources], 0),
+            lab=torch.cat([self._rg_bank_labels[u][:quota[u]] for u in sources], 0),
+            lag=torch.cat([torch.full((quota[u],), t - u, dtype=torch.long) for u in sources], 0),
+            raw=next(iter(sources.values())).dtype)
+        gen = self._rg_gen(t, j, tag=sum(map(ord, "e2")))
+        schedule = R.RefitSchedule.from_pool(_E2_BUDGET, cfg["val_frac"], gen)
+        if (schedule.n_train, schedule.n_holdout) != (_E2_TRAIN, _E2_HOLDOUT):
+            raise RuntimeError("Stage 4B budget split is not 450/50")
+        reference = None
+        for arm in _STAGE4B_REFITS:
+            pool = pools[arm]
+            if len(pool["z"]) != _E2_BUDGET or len(pool["key"].unique()) != _E2_BUDGET:
+                raise RuntimeError(f"Stage 4B {arm} pool is not 500 distinct samples at task {t}, head {j}")
+            train, holdout = schedule.split(pool["z"])
+            train_key, holdout_key = schedule.split(pool["key"])
+            overlap = int(len(set(train_key.tolist()) & set(holdout_key.tolist())))
+            if overlap:
+                raise RuntimeError(f"Stage 4B {arm} train and holdout share {overlap} samples at task {t}, head {j}")
+            start = perf_counter()
+            result = R.consolidate_head(self._network.fc, j, st, train, cfg, self._device, gen,
+                                        schedule=schedule, diagnostic_ood=holdout)
+            _, info = result
+            consolidated[arm, j] = result
+            signature = tuple(info[k] for k in ("updates", "pseudo_sha256", "index_sha256"))
+            reference = signature if reference is None else reference
+            if signature != reference:
+                raise RuntimeError(f"Stage 4B refit schedules differ at task {t}, head {j}")
+            per_class = torch.unique(pool["lab"], return_counts=True)[1]
+            lag_train, lag_holdout = schedule.split(pool["lag"])
+            logging.info("[R4REFIT] %s", json.dumps(dict(
+                task=t, head=j, arm=arm, head_age=t - j, budget=_E2_BUDGET, train=len(train), holdout=len(holdout),
+                source_lags_pre=self._rg_count_by(pool["lag"]),
+                source_lags_train=self._rg_count_by(lag_train),
+                source_lags_holdout=self._rg_count_by(lag_holdout),
+                classes=int(len(per_class)), per_class_min=int(per_class.min()), per_class_max=int(per_class.max()),
+                updates=info["updates"], reuse=info["updates"] * cfg["bs"] / len(train),
+                dtype=f"{str(pool['raw']).removeprefix('torch.')}->{str(train.dtype).removeprefix('torch.')}",
+                pseudo_sha256=info["pseudo_sha256"], index_sha256=info["index_sha256"],
+                train_ids_sha256=R.tensor_sha256(train_key), holdout_ids_sha256=R.tensor_sha256(holdout_key),
+                id_overlap=overlap, refit_seconds=perf_counter() - start), sort_keys=True))
+
+    def _rg_log_r4map(self, t, maps, consolidated):
+        """[R4MAP]: mỗi (t, j) có hash mapping M1 và của arm mới, cờ dùng chung object khi bắt buộc."""
+        arms = {"m1nc": "m1ncgate" in _STAGE4B_EXTRA[self._rg_stage4b],
+                "cur": self._rg_e2, "past": self._rg_e2}
+        original = self._network.fc.mapping_layer
+        for j in range(t):
+            m1 = maps["m1"][j]
+            if m1 is original[j] or m1 is not consolidated["m1", j][0]:
+                raise RuntimeError(f"Stage 4B M1 mapping is not the relearned object at task {t}, head {j}")
+            record = dict(task=t, head=j, m1_sha256=self._rg_mapping_digest(m1), arms={})
+            for source, on in arms.items():
+                if not on or source not in maps:
+                    continue
+                shared = maps[source][j] is m1
+                if source == "m1nc":
+                    required = True
+                else:
+                    required = not self._rg_e2_pairs[t, j]["compared"]
+                if shared != required:
+                    raise RuntimeError(f"Stage 4B {source} mapping sharing violates the design at task {t}, head {j}")
+                digest = self._rg_mapping_digest(maps[source][j])
+                if not shared and (maps[source][j] is original[j] or digest == self._rg_mapping_digest(original[j])):
+                    raise RuntimeError(f"Stage 4B {source} mapping is the original head at task {t}, head {j}")
+                record["arms"][source] = dict(sha256=digest, shared_with_m1=shared, shared_required=required)
+            logging.info("[R4MAP] %s", json.dumps(record, sort_keys=True))
 
     def _rg_orig_scores(self, j, z, n_cls):
         """Max-logit of the ORIGINAL head j on the valid ETF columns, float64 numpy."""
@@ -312,7 +489,7 @@ class RetroMixin:
         cfg = self._rg_cfg
         maps, cal = {}, {}
         formula = "m1" if v == "m1nc" else v
-        retrain = formula in _ROUND1_REFITS
+        retrain = formula in _ROUND1_REFITS or formula in _STAGE4B_REFITS
         use_cal = v != "m1nc"
         new_synth = not self._rg_round1 and (bool(self.args.get("rg_new_synth", False)) or formula == "m1synth")
         for j in range(t + 1):
@@ -512,6 +689,8 @@ class RetroMixin:
                         raise RuntimeError(f"Round 1 routing invariant failed at task {t}, variant {v}")
                     if v == "plattgate" and t <= 1 and not np.array_equal(cls_pred, base_pred):
                         raise RuntimeError(f"Round 2 plattgate differs from R0 at task {t}")
+                    if v in _STAGE4B_ARMS and t <= 1 and not np.array_equal(cls_pred, base_pred):
+                        raise RuntimeError(f"Stage 4B {v} differs from R0 at task {t}")
                     logging.info("[R1GATE] task=%d arm=%s gate=1 classes=1 wp=1 stage0=1", t, v)
             def fmt(mask):
                 n = max(int(mask.sum()), 1)
@@ -522,7 +701,7 @@ class RetroMixin:
             newm = tg_task == t
             logging.info("[RETRO] task={} variant={} total: {} | old: {} | new: {}".format(
                 t, v, fmt(allm), fmt(~newm), fmt(newm)))
-            if self._rg_round3:
+            if self._rg_task_accuracy is not None:
                 self._rg_log_task_accuracy(t, v, tg_task, ok_all, ok_tp, last)
             # AUROC mỗi đầu (điểm gốc max-logit, đơn điệu với hiệu chỉnh)
             if not self._rg_round1:
