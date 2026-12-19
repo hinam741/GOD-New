@@ -510,16 +510,34 @@ _OLD_ARMS = ["b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"]
 _SHARED_TAGS = r"\[(R1REFIT|R1CAL|RETRO|R1GATE|R1STATE|RTCM|R1MEM)\]"
 
 
+class _FixtureDS(Dataset):
+    def __init__(self, feats, labels):
+        self.feats, self.labels = feats, labels.numpy()
+
+    def __len__(self):
+        return len(self.feats)
+
+    def __getitem__(self, i):
+        return i, self.feats[i], int(self.labels[i])
+
+
+_C1B_ARMS = ["owgate", "twgate", "twplusgate", "ow2gate"]
+# Production-like refit settings: with 2 classes per task the pseudo-ID step floor must exceed ceil(900/bs) as it does on Cars/CIFAR-100.
+_C1B_KW = dict(bs=256, tweak=dict(rg_epochs=1, rg_pseudo_per_class=2000))
+
+
 def _stage_run(mode, n_tasks=3, per_class=16, variants=None, tweak=None, bs=64):
-    """Round 1 (mode None) or 4B fixture on CPU. Returns (log text, learner)."""
+    """Round 1 (mode None), 4B (e1/e2/e1e2) or 4C ("c1b") fixture on CPU. Returns (log text, learner)."""
     torch.manual_seed(5)
     np.random.seed(5)
     random.seed(5)
-    extra = {"e1": ["m1ncgate"], "e2": ["curgate", "pastgate"], "e1e2": ["m1ncgate", "curgate", "pastgate"]}
+    extra = {"e1": ["m1ncgate"], "e2": ["curgate", "pastgate"], "e1e2": ["m1ncgate", "curgate", "pastgate"],
+             "c1b": _C1B_ARMS}
     learner = RetroMixin()
     learner.args = dict(seed=1993, batch_size=8, retro=True, rg_round1=True, dataset="cars", rg_provenance={},
                         rg_variants=variants or _OLD_ARMS + extra.get(mode, []), rg_epochs=1,
-                        rg_pseudo_per_class=4, rg_stage4b=mode)
+                        rg_pseudo_per_class=4, rg_stage4b=None if mode == "c1b" else mode,
+                        rg_stage4c="c1b" if mode == "c1b" else None)
     if tweak:
         learner.args.update(tweak)
     learner._device = "cpu"
@@ -540,8 +558,15 @@ def _stage_run(mode, n_tasks=3, per_class=16, variants=None, tweak=None, bs=64):
         feats = torch.randn(len(labels), 4, generator=g) + labels[:, None]
         return list(zip(torch.arange(len(labels)).split(8), feats.split(8), labels.split(8)))
 
+    def dataset(classes, source, mode=None):
+        batches = loader(classes, source)
+        return _FixtureDS(torch.cat([f for _, f, _ in batches]), torch.cat([y for _, _, y in batches]))
+
+    learner.data_manager.get_dataset = dataset
+    no_workers = lambda ds, **kw: DataLoader(ds, **{**kw, "num_workers": 0})
     out = []
-    with patch.object(learner, "_rg_loader", side_effect=loader):
+    with patch.object(learner, "_rg_loader", side_effect=loader), \
+         patch("utils.retro_learner.DataLoader", side_effect=no_workers):
         for task in range(n_tasks):
             learner._cur_task, learner._known_classes = task, 2 * task
             learner._network.fc.add_task_layer()
@@ -923,14 +948,32 @@ def _records_task(log):
 NOTEBOOK = Path(__file__).resolve().parents[2] / "ipynb" / "fork-of-god-official.ipynb"
 
 
+def _archived_4c_cell10(source):
+    """CELL 10 as it was while 4C was the active launcher: the commented 4C archive, uncommented again.
+
+    The notebook now ends with the CUB Round 3 export launcher; the tests below keep checking the 4C launcher
+    semantics on this reconstruction. Exact archive retention is asserted in test_export_cub_round3.py."""
+    note = "# (Lưu trữ 19/12/2026 khi chuyển sang export CUB Round 3 seed 1996"
+    if note not in source:
+        return source
+    head, rest = source.split(note, 1)
+    archived = rest.split("\n", 1)[1].split("\n\n# ===== ROUND3 EXPORT", 1)[0]
+    return head + "\n".join("" if line == "#" else line[2:] for line in archived.splitlines()) + "\n"
+
+
 def _notebook_cell(label):
     cells = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
-    return next("".join(c["source"]) for c in cells if any(s.startswith(f"# CELL {label}") for s in c["source"][:3]))
+    cell = next("".join(c["source"]) for c in cells if any(s.startswith(f"# CELL {label}") for s in c["source"][:3]))
+    return _archived_4c_cell10(cell) if label == "10" else cell
 
 
 @unittest.skipUnless(NOTEBOOK.is_file(), "the ignored notebook is not present")
-class RetroStage4BLauncherTests(unittest.TestCase):
+class RetroStage4CLauncherTests(unittest.TestCase):
     """CELL 5 config generation and CELL 10 launcher, with subprocess mocked (no Kaggle, no GPU)."""
+
+    OLD = ["b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"]
+    NEW = ["owgate", "twgate", "twplusgate", "ow2gate"]
+    REAL_SHA = "32aa17d6e17b43500f531d5f6dc9bc93e56ed8841b8a75682e1bb295d722405b"
 
     @classmethod
     def setUpClass(cls):
@@ -941,6 +984,7 @@ class RetroStage4BLauncherTests(unittest.TestCase):
         cls.base = root / "GOD"
         cls.data = root / "data"
         (cls.base / "utils").mkdir(parents=True)
+        (cls.base / "REVISION").write_text("0" * 40 + "\n")
         for name in ("retro_learner.py", "retro.py"):
             (cls.base / "utils" / name).write_text((Path(__file__).resolve().parents[1] / "utils" / name)
                                                    .read_text(encoding="utf-8"), encoding="utf-8")
@@ -970,125 +1014,115 @@ class RetroStage4BLauncherTests(unittest.TestCase):
         return ns
 
     def launch(self, ns, source=None):
-        source = source or self.cell10.replace("32aa17d6e17b43500f531d5f6dc9bc93e56ed8841b8a75682e1bb295d722405b",
-                                               self.fake_sha)
+        source = source or self.cell10.replace(self.REAL_SHA, self.fake_sha)
         with patch("subprocess.run") as run, patch("shutil.which", return_value=None), \
                 patch("builtins.print") as printed:
             exec(source, ns)
         return run, printed
 
-    def test_cell5_generates_exactly_the_six_4b_configs_with_exact_arm_sets(self):
+    def test_cell5_generates_the_two_4c_configs_and_still_the_six_4b_configs(self):
         exps = self.base / "exps"
-        found = sorted(p.name for p in exps.glob("*rg_4b_*"))
-        self.assertEqual(found, sorted(f"{ds}_paper_rg_4b_{mode}_T10.json"
-                                       for ds in ("cars", "cifar100") for mode in ("e1", "e2", "e1e2")))
-        old = ["b1gate", "b1realgate", "m1idgate", "m1synthgate", "m1gate"]
-        extra = {"e1": ["m1ncgate"], "e2": ["curgate", "pastgate"], "e1e2": ["m1ncgate", "curgate", "pastgate"]}
+        self.assertEqual(sorted(p.name for p in exps.glob("*rg_4c_*")),
+                         [f"{ds}_paper_rg_4c_c1b_T10.json" for ds in ("cars", "cifar100")])
+        self.assertEqual(len(list(exps.glob("*rg_4b_*"))), 6)
         for ds in ("cars", "cifar100"):
             round1 = json.loads((exps / f"{ds}_paper_rg_round1_T10.json").read_text())
-            for mode, arms in extra.items():
-                cfg = json.loads((exps / f"{ds}_paper_rg_4b_{mode}_T10.json").read_text())
-                self.assertEqual((cfg["rg_stage4b"], cfg["rg_variants"], cfg["seed"], cfg["prefix"], cfg["logname"]),
-                                 (mode, old + arms, [1993], f"rg_4b_{mode}", f"{ds}_paper_rg_4b_{mode}_T10"))
-                self.assertTrue(cfg["rg_round1"])
-                self.assertFalse(cfg.get("rg_score_only") or cfg.get("rg_round3"))
-                same = {k: v for k, v in cfg.items() if k not in ("rg_stage4b", "rg_variants", "prefix", "logname")}
-                self.assertEqual(same, {k: v for k, v in round1.items() if k not in ("rg_variants", "prefix", "logname")})
-            self.assertNotIn("rg_stage4b", round1)       # Round 1 config is untouched
-        self.assertFalse(list(exps.glob("*rg_4b_*_T10_s*")))
+            cfg = json.loads((exps / f"{ds}_paper_rg_4c_c1b_T10.json").read_text())
+            self.assertEqual((cfg["rg_stage4c"], cfg["rg_variants"], cfg["seed"], cfg["prefix"], cfg["logname"]),
+                             ("c1b", self.OLD + self.NEW, [1993], "rg_4c_c1b", f"{ds}_paper_rg_4c_c1b_T10"))
+            self.assertTrue(cfg["rg_round1"])
+            self.assertFalse(cfg.get("rg_score_only") or cfg.get("rg_round3") or cfg.get("rg_stage4b"))
+            same = {k: v for k, v in cfg.items() if k not in ("rg_stage4c", "rg_variants", "prefix", "logname", "rg_provenance")}
+            self.assertEqual(same, {k: v for k, v in round1.items() if k not in ("rg_variants", "prefix", "logname")})
+            self.assertNotIn("rg_stage4c", round1)
+        self.assertFalse(list(exps.glob("*rg_4c_*_T10_s*")))
 
-    def test_launcher_has_one_active_mode_and_only_the_4b_block_is_executable(self):
+    def test_launcher_has_one_active_block_and_everything_earlier_is_archived(self):
         import ast
         source = self.cell10
         ast.parse(source)
-        active = [line for line in source.splitlines() if re.match(r"STAGE4B_MODE\s*=", line)]
-        self.assertEqual(active, ['STAGE4B_MODE = "e1e2"                  # e1: m1ncgate | e2: curgate + pastgate | e1e2: cả ba arm mới'])
-        self.assertIn('STAGE4B_MODES = ("e1", "e2", "e1e2")', source)
-        top = [n for n in ast.parse(source).body]
+        top = ast.parse(source).body
         names = {t.id for n in top if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
         names |= {n.name for n in top if isinstance(n, ast.FunctionDef)}
-        self.assertEqual(names, {"DS", "STAGE", "STAGE4B_MODES", "STAGE4B_MODE", "STAGE4B_SEED",
-                                 "STAGE4B_CHECKPOINT_SHA256", "STAGE4B_OLD_ARMS", "prepare_4b"})
-        for marker in ("ROUND3", "ROUND2", "ROUND1", "prepare_round", "round3_official_cub", 'STAGE == "P0"', 'STAGE == "PILOT"'):
+        self.assertEqual(names, {"DS", "STAGE", "STAGE4C_SEED", "STAGE4C_CHECKPOINT_SHA256", "STAGE4C_OLD_ARMS",
+                                 "STAGE4C_NEW_ARMS", "prepare_4c"})
+        for marker in ("ROUND3", "ROUND2", "ROUND1", "prepare_round", "round3_official_cub", 'STAGE == "P0"',
+                       'STAGE == "PILOT"', "prepare_4b", 'STAGE == "4B"', "STAGE4B_MODE"):
             for number, line in enumerate(source.splitlines(), 1):
                 if marker in line:
                     self.assertTrue(line.lstrip().startswith("#"), f"active prior-round line {number}: {line}")
-        for text in ("def round3_official_cub", "def prepare_round3", 'if globals().get("STAGE") == "ROUND3"'):
-            self.assertIn("# " + text.replace("if globals", "if globals"), source)    # archived verbatim
+        for text in ("def round3_official_cub", "def prepare_round3", "def prepare_4b"):
+            self.assertIn("# " + text, source)
 
-    def test_archived_round3_text_is_retained_exactly(self):
-        original = "".join(json.loads((NOTEBOOK.parent / (NOTEBOOK.name + ".bak_20261218_4b")).read_text(encoding="utf-8"))
-                           ["cells"][9]["source"]) if (NOTEBOOK.parent / (NOTEBOOK.name + ".bak_20261218_4b")).is_file() else None
-        if original is None:
-            self.skipTest("pre-4B notebook backup is not present")
-        block = original.split("# ===== ROUND3 |", 1)[1].split("\n", 1)[1]
-        archived = self.cell10.split("# ===== ROUND3 |", 1)[1].split("\n", 1)[1]
-        recovered = []
-        for line in archived.split("# ===== 4B |")[0].splitlines()[1:]:
-            recovered.append("" if line == "#" else line[2:])
-        self.assertEqual("\n".join(recovered).strip(), block.strip())
+    def test_archived_4b_and_round3_text_are_retained_exactly(self):
+        backup = NOTEBOOK.parent / (NOTEBOOK.name + ".bak_20261219_4c")
+        if not backup.is_file():
+            self.skipTest("pre-4C notebook backup is not present")
+        original = "".join(json.loads(backup.read_text(encoding="utf-8"))["cells"][9]["source"])
+        note = "# (Lưu trữ 19/12/2026 khi chuyển sang 4C"
+        archived, active = self.cell10.split(note, 1)[1].split("\n", 1)[1].split("\n# ===== 4C |", 1)
+        recovered = "\n".join("" if line == "#" else line[2:] for line in archived.splitlines())
+        self.assertEqual(recovered.strip(), ("# ===== 4B |" + original.split("# ===== 4B |", 1)[1]).strip())
+        self.assertEqual(self.cell10.split(note, 1)[0].strip(), original.split("# ===== 4B |", 1)[0].strip()
+                         .replace("4B: rg_4b_<mode> (xem khối 4B cuối cell)",
+                                  "4B (lưu trữ): rg_4b_<mode> | 4C: rg_4c_c1b (khối 4C cuối cell)"))
 
-    def test_every_mode_and_dataset_launches_exactly_one_matching_job_even_with_stale_state(self):
+    def test_both_datasets_launch_exactly_one_matching_job_even_with_stale_state(self):
         stale = [{}, {"STAGE": "ROUND3", "DS": "cub"}, {"STAGE": "ROUND1", "DS": "imageneta"},
-                 {"STAGE": "P0", "DS": "cars"}, {"STAGE": "PILOT"}, {"STAGE": "ROUND2", "ROUND2_SEED": 1995},
-                 {"STAGE": "4B", "DS": "cifar100", "STAGE4B_MODE": "e2"}]
-        for mode in ("e1", "e2", "e1e2"):
-            for ds in ("cars", "cifar100"):
-                for state in stale:
-                    with self.subTest(mode=mode, ds=ds, stale=state):
-                        source = self.cell10.replace('STAGE4B_MODE = "e1e2"', f'STAGE4B_MODE = "{mode}"').replace(
-                            'DS = "cars"', f'DS = "{ds}"')
-                        ns = self.namespace(**state)
-                        run, _ = self.launch(ns, source.replace(
-                            "32aa17d6e17b43500f531d5f6dc9bc93e56ed8841b8a75682e1bb295d722405b", self.fake_sha))
-                        self.assertEqual(run.call_count, 1)
-                        args, kwargs = run.call_args
-                        config = self.base / "exps" / f"{ds}_paper_rg_4b_{mode}_T10.json"
-                        self.assertEqual(args[0][1:], ["main.py", "--config", str(config)])
-                        self.assertEqual((kwargs["cwd"], kwargs["check"]), (str(self.base), True))
-                        self.assertEqual(ns["STAGE"], "4B")
-                        cfg = json.loads(config.read_text())
-                        self.assertEqual((cfg["rg_stage4b"], cfg["rg_provenance"]["dataset"], cfg["rg_provenance"]["seed"],
-                                          cfg["rg_provenance"]["tasks"], cfg["rg_provenance"]["mode"],
-                                          cfg["rg_provenance"]["checkpoint_variant"]), (mode, ds, 1993, 10, "All", "in1k"))
-                        self.assertEqual(cfg["rg_provenance"]["full_config"]["rg_variants"], cfg["rg_variants"])
-                        self.assertNotIn("prepare_round3", ns)
-                        self.assertNotIn("ROUND3_SEED", ns)
+                 {"STAGE": "P0", "DS": "cars"}, {"STAGE": "PILOT"}, {"STAGE": "4B", "DS": "cifar100", "STAGE4B_MODE": "e2"}]
+        for ds in ("cars", "cifar100"):
+            for state in stale:
+                with self.subTest(ds=ds, stale=state):
+                    source = self.cell10.replace('DS = "cars"', f'DS = "{ds}"').replace(self.REAL_SHA, self.fake_sha)
+                    ns = self.namespace(**state)
+                    run, _ = self.launch(ns, source)
+                    self.assertEqual(run.call_count, 1)
+                    args, kwargs = run.call_args
+                    config = self.base / "exps" / f"{ds}_paper_rg_4c_c1b_T10.json"
+                    self.assertEqual(args[0][1:], ["main.py", "--config", str(config)])
+                    self.assertEqual((kwargs["cwd"], kwargs["check"]), (str(self.base), True))
+                    self.assertEqual(ns["STAGE"], "4C")
+                    cfg = json.loads(config.read_text())
+                    self.assertEqual((cfg["rg_stage4c"], cfg["rg_provenance"]["dataset"], cfg["rg_provenance"]["seed"],
+                                      cfg["rg_provenance"]["tasks"], cfg["rg_provenance"]["mode"],
+                                      cfg["rg_provenance"]["checkpoint_variant"]), ("c1b", ds, 1993, 10, "All", "in1k"))
+                    self.assertEqual(cfg["rg_provenance"]["full_config"]["rg_variants"], cfg["rg_variants"])
+                    self.assertNotIn("prepare_round3", ns)
 
-    def test_default_launch_is_cars_e1e2(self):
+    def test_default_launch_is_cars(self):
         ns = self.namespace()
         run, _ = self.launch(ns)
-        self.assertEqual((ns["DS"], ns["STAGE4B_MODE"]), ("cars", "e1e2"))
-        self.assertTrue(run.call_args[0][0][-1].endswith("cars_paper_rg_4b_e1e2_T10.json"))
+        self.assertEqual(ns["DS"], "cars")
+        self.assertTrue(run.call_args[0][0][-1].endswith("cars_paper_rg_4c_c1b_T10.json"))
 
     def test_invalid_selection_wrong_checkpoint_stale_code_or_edited_config_never_launch(self):
-        fake = self.fake_sha
-        real = "32aa17d6e17b43500f531d5f6dc9bc93e56ed8841b8a75682e1bb295d722405b"
-        good = self.cell10.replace(real, fake)
+        good = self.cell10.replace(self.REAL_SHA, self.fake_sha)
         cases = {
-            "unknown mode": good.replace('STAGE4B_MODE = "e1e2"', 'STAGE4B_MODE = "e3"'),
             "wrong dataset": good.replace('DS = "cars"', 'DS = "cub"'),
-            "wrong seed": good.replace("STAGE4B_SEED = 1993", "STAGE4B_SEED = 1994"),
+            "wrong seed": good.replace("STAGE4C_SEED = 1993", "STAGE4C_SEED = 1994"),
             "wrong checkpoint": self.cell10,
         }
         for label, source in cases.items():
             with self.subTest(label), self.assertRaises(ValueError):
-                run, _ = self.launch(self.namespace(), source)
-        with self.subTest("tampered config"):
-            config = self.base / "exps" / "cars_paper_rg_4b_e1e2_T10.json"
-            original = config.read_text()
-            cfg = json.loads(original)
-            cfg["rg_variants"] = cfg["rg_variants"][:-1]
-            config.write_text(json.dumps(cfg))
-            try:
-                with self.assertRaises(ValueError):
-                    self.launch(self.namespace(), good)
-            finally:
-                config.write_text(original)
+                self.launch(self.namespace(), source)
+        config = self.base / "exps" / "cars_paper_rg_4c_c1b_T10.json"
+        for label, change in (("dropped arm", lambda c: c.update(rg_variants=c["rg_variants"][:-1])),
+                              ("4b flag", lambda c: c.update(rg_stage4b="e1")),
+                              ("other mode", lambda c: c.update(rg_stage4c="c2"))):
+            with self.subTest("tampered config: " + label):
+                original = config.read_text()
+                cfg = json.loads(original)
+                change(cfg)
+                config.write_text(json.dumps(cfg))
+                try:
+                    with self.assertRaises(ValueError):
+                        self.launch(self.namespace(), good)
+                finally:
+                    config.write_text(original)
         with self.subTest("old god-code"):
             learner = self.base / "utils" / "retro_learner.py"
             original = learner.read_text(encoding="utf-8")
-            learner.write_text(original.replace("_rg_e2_refits", "_removed"), encoding="utf-8")
+            learner.write_text(original.replace("_rg_c1b_refits", "_removed"), encoding="utf-8")
             try:
                 with self.assertRaisesRegex(RuntimeError, "Update the god-code"):
                     self.launch(self.namespace(), good)
@@ -1275,10 +1309,17 @@ class RetroStage4BValidatorTests(unittest.TestCase):
         self.assertLess(gate, source.index("report_stage4b(_t"))
         self.assertLess(gate, source.index("report_round1(_t, names, by_task, all_metrics)\n    if stage4b_mode(names):"))
         stop = source.index("if _parity_ok is False:")
-        self.assertRegex(source[stop:stop + 300], r"INVALID: 4B interpretation stopped[\s\S]*continue")
+        self.assertRegex(source[stop:stop + 300], r"INVALID: 4B/4C interpretation stopped[\s\S]*continue")
         self.assertIn("verdicts=bool(_parity_ok)", source)
-        self.assertIn("stage4b_mode(names) and _parity_ok", source)
+        self.assertIn("(stage4b_mode(names) or stage4c_mode(names)) and _parity_ok", source)
+        self.assertLess(gate, source.index("report_stage4c(_t"))
         self.assertIn("ROUND1 parity PENDING", source)
+
+    def ow2_copies_ow(self, log):
+        rows = [json.loads(row) for row in re.findall(r"\[R4CREFIT\] (\{.+\})", log)]
+        ow = next(r for r in rows if r["arm"] == "ow" and (r["task"], r["head"]) == (1, 0))
+        ow2 = next(r for r in rows if r["arm"] == "ow2" and (r["task"], r["head"]) == (1, 0))
+        return log.replace(ow2["train_ids_sha256"], ow["train_ids_sha256"])
 
     def test_corrupted_logs_are_rejected(self):
         log = self.logs["e1e2"]
@@ -1430,3 +1471,350 @@ class RetroLogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetroStage4CFlagTests(unittest.TestCase):
+    def init(self, **kwargs):
+        learner = RetroMixin()
+        learner.args = dict(seed=1, retro=True, rg_round1=True, **kwargs)
+        learner._retro_init()
+        return learner
+
+    def test_default_off_and_flag_is_validated(self):
+        self.assertIsNone(self.init()._rg_stage4c)
+        self.assertFalse(self.init()._rg_c1b)
+        self.assertTrue(self.init(rg_stage4c="c1b")._rg_c1b)
+        with self.assertRaisesRegex(ValueError, "must be 'c1b'"):
+            self.init(rg_stage4c="c2")
+        learner = RetroMixin()
+        learner.args = dict(seed=1, retro=True, rg_stage4c="c1b")
+        with self.assertRaisesRegex(ValueError, "requires retro and rg_round1"):
+            learner._retro_init()
+
+    def test_conflicts_and_bank_settings_are_rejected(self):
+        for bad in (dict(rg_stage4b="e1"), dict(rg_score_only=True), dict(rg_round3=True, dataset="cub")):
+            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                self.init(rg_stage4c="c1b", **bad)
+        for bad in (dict(rg_ood_bank=False), dict(rg_bank_per_task=400), dict(rg_val_frac=0.2)):
+            with self.assertRaisesRegex(ValueError, "requires the OOD bank"):
+                self.init(rg_stage4c="c1b", **bad)
+        learner = RetroMixin()
+        learner.args = dict(seed=1, retro=True, rg_round1=True, rg_stage4c="c1b")
+        learner._ns_on = True
+        with self.assertRaisesRegex(ValueError, "NullSplit off"):
+            learner._retro_init()
+
+    def test_arms_are_rejected_when_the_flag_is_off_and_arm_set_is_exact(self):
+        for flag in (False, True):
+            learner = RetroMixin()
+            learner.args = dict(seed=1, retro=True, rg_round1=flag, rg_variants=_OLD_ARMS + ["owgate"])
+            learner._retro_init()
+            learner._cur_task = 0
+            with self.assertRaisesRegex(ValueError, "require rg_stage4c"):
+                learner._retro_after_task()
+        for variants in (_OLD_ARMS + _C1B_ARMS[:3], _OLD_ARMS + _C1B_ARMS + ["curgate"]):
+            learner = RetroMixin()
+            learner.args = dict(seed=1, retro=True, rg_round1=True, rg_stage4c="c1b", rg_variants=variants)
+            learner._retro_init()
+            learner._cur_task, learner._network = 0, SimpleNamespace()
+            learner.data_manager = SimpleNamespace(nb_tasks=3)
+            with self.assertRaises(ValueError):
+                learner._retro_after_task()
+
+
+class RetroStage4CSpecTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.log, cls.learner = _stage_run("c1b", n_tasks=4, per_class=300, **_C1B_KW)
+
+    def spec(self, j, t):
+        return self.learner._rg_c1b_specs(j, t)
+
+    def test_sources_quotas_and_remainder_follow_the_design(self):
+        spec = self.spec(1, 3)
+        self.assertEqual([u for u, _ in spec["ow"]], [2, 3])
+        self.assertEqual([u for u, _ in spec["tw"]], [0, 2, 3])
+        self.assertEqual({u: len(p) for u, p in spec["ow"]}, {2: 250, 3: 250})
+        self.assertEqual({u: len(p) for u, p in spec["tw"]}, {0: 166, 2: 167, 3: 167})
+        self.assertEqual({u: len(p) for u, p in spec["twplus"]}, {2: 250, 3: 250, 0: 500})
+        self.assertEqual([u for u, _ in spec["twplus"]], [2, 3, 0])
+        self.assertEqual({u: len(p) for u, p in spec["ow2"]}, {2: 250, 3: 250})
+        self.assertEqual({u: len(p) for u, p in self.spec(2, 3)["ow"]}, {3: 500})
+
+    def test_ow_rows_are_a_bank_prefix_and_ow2_is_disjoint_from_ow_when_rows_remain(self):
+        learner = self.learner
+        for u, positions in self.spec(0, 3)["ow"]:
+            self.assertEqual(positions, learner._rg_c1b_order(u, 241)[:len(positions)])
+            self.assertEqual(len(learner._rg_bank[0][u]), 500)
+        for (u, ow), (_, ow2) in zip(self.spec(1, 3)["ow"], self.spec(1, 3)["ow2"]):
+            self.assertEqual(len(ow), len(ow2))
+            self.assertFalse(set(ow) & set(ow2))
+        # 600 sampled images, quota 500: only 100 spare rows, so 400 rows must overlap with ow
+        positions = learner._rg_c1b_ow2_positions(3, 500)
+        used = set(learner._rg_c1b_order(3, 241)[:500])
+        self.assertEqual((len(positions), sum(p in used for p in positions)), (500, 400))
+
+    def test_order_is_class_round_robin_and_reproduces_the_bank_selection(self):
+        learner = self.learner
+        for u in range(1, 4):
+            order = learner._rg_c1b_order(u, 241)
+            _, idx, labels = learner._rg_c1b_subsample(u)
+            self.assertEqual(sorted(order), list(range(len(labels))))
+            counts = torch.bincount(labels[order[:500]] - labels.min())
+            self.assertLessEqual(int(counts.max() - counts.min()), 1)
+            self.assertTrue(torch.equal(learner._rg_bank_ids[u] & ((1 << 40) - 1), torch.as_tensor(idx[order[:500]])))
+
+    def test_oracle_extraction_of_a_banked_task_reproduces_the_bank(self):
+        from utils import retro as R
+        learner = self.learner
+        u, j = 3, 1
+        positions = learner._rg_c1b_order(u, 241)[:20]
+        ds, idx, _ = learner._rg_c1b_subsample(u)
+        loader = DataLoader(torch.utils.data.Subset(ds, positions), batch_size=8, shuffle=False)
+        z, _, ids = R.extract_path_feats(learner._network.backbone, loader, "cpu", [j], return_ids=True)
+        self.assertTrue(torch.equal(z[j].half(), learner._rg_bank[j][u][:20]))
+        self.assertTrue(np.array_equal(np.asarray(ids), idx[positions]))
+
+    def test_too_small_a_task_is_reported(self):
+        with self.assertRaisesRegex(RuntimeError, "only 600 sampled images, quota is 601"):
+            self.learner._rg_c1b_take(1, 601)
+
+
+class RetroStage4CRunTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base_log, _ = _stage_run(None, n_tasks=4, per_class=300, **_C1B_KW)
+        cls.log, cls.learner = _stage_run("c1b", n_tasks=4, per_class=300, **_C1B_KW)
+
+    def by_pair(self):
+        out = {}
+        for r in _records(self.log, "R4CREFIT"):
+            out.setdefault((r["task"], r["head"]), {})[r["arm"]] = r
+        return out
+
+    def test_every_old_head_is_refitted_by_four_arms_with_the_designed_budgets(self):
+        pairs = self.by_pair()
+        self.assertEqual(sorted(pairs), [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2)])
+        for (t, j), arms in pairs.items():
+            self.assertEqual(set(arms), {"ow", "tw", "twplus", "ow2"})
+            for name in ("ow", "tw", "ow2"):
+                r = arms[name]
+                self.assertEqual((r["pool"], r["train"], r["holdout"], r["id_overlap"]), (500, 450, 50, 0), (t, j, name))
+            plus = arms["twplus"]
+            self.assertEqual((plus["pool"], plus["train"], plus["holdout"]), (1000, 900, 100) if j else (500, 450, 50))
+            self.assertEqual(arms["ow"]["k"], t - j)
+            self.assertEqual(arms["tw"]["k"], t)
+            self.assertEqual(sum(arms["ow"]["sources"].values()), 500)
+            self.assertEqual(set(arms["tw"]["sources"]), {str(u) for u in range(t + 1) if u != j})
+
+    def test_schedules_match_where_required(self):
+        for (t, j), arms in self.by_pair().items():
+            ref = (arms["ow"]["updates"], arms["ow"]["pseudo_sha256"], arms["ow"]["index_sha256"])
+            self.assertEqual((arms["tw"]["updates"], arms["tw"]["pseudo_sha256"], arms["tw"]["index_sha256"]), ref)
+            self.assertEqual(arms["ow2"]["updates"], ref[0])
+            self.assertNotEqual((arms["ow2"]["pseudo_sha256"], arms["ow2"]["index_sha256"]), ref[1:])
+            self.assertEqual(arms["twplus"]["updates"], ref[0])
+            if j:
+                self.assertNotEqual(arms["twplus"]["index_sha256"], ref[2])
+            else:
+                self.assertEqual(arms["twplus"]["pseudo_sha256"], ref[1])
+
+    def test_ow2_differs_from_ow_and_head0_pools_of_ow_tw_twplus_are_identical(self):
+        for (t, j), arms in self.by_pair().items():
+            self.assertNotEqual(arms["ow2"]["train_ids_sha256"], arms["ow"]["train_ids_sha256"])
+            self.assertIsNone(arms["ow"]["shared_with_ow"])
+            if j == 0:
+                for name in ("tw", "twplus"):
+                    self.assertEqual(arms[name]["train_ids_sha256"], arms["ow"]["train_ids_sha256"])
+                    self.assertEqual(arms[name]["mapping_sha256"], arms["ow"]["mapping_sha256"])
+            else:
+                self.assertNotEqual(arms["tw"]["train_ids_sha256"], arms["ow"]["train_ids_sha256"])
+        self.assertEqual(len(re.findall(r"\[R4C0\] task=\d pools_equal=1 mapping_equal=1", self.log)), 3)
+
+    def test_earlier_task_negatives_are_only_in_two_way_arms(self):
+        for (t, j), arms in self.by_pair().items():
+            for name in ("ow", "ow2"):
+                self.assertTrue(all(int(u) > j for u in arms[name]["sources"]))
+            self.assertEqual(any(int(u) < j for u in arms["tw"]["sources"]), j > 0)
+            self.assertEqual(any(int(u) < j for u in arms["twplus"]["sources"]), j > 0)
+
+    def test_roundtrip_and_oracle_cost_lines_are_logged(self):
+        rt = re.findall(r"\[R4CRT\] task=(\d) head=(\d) source=(\d) n=8 rel_max=(\S+) ids_match=1", self.log)
+        self.assertEqual({int(t) for t, *_ in rt}, {2, 3})
+        self.assertTrue(all(float(r[3]) <= 1e-2 for r in rt))
+        self.assertEqual(len(re.findall(r"\[R4CORACLE\]", self.log)), 3)
+
+    def test_old_arms_match_round1_and_new_arms_equal_r0_at_stage_0_and_1(self):
+        arms = _C1B_ARMS + ["ow", "tw", "twplus", "ow2"]
+        self.assertEqual(_shared_lines(self.base_log, arms), _shared_lines(self.log, arms))
+        self.assertEqual(len(re.findall(r"\[RETRO\]", self.log)), 10 * 4)
+        rows = {}
+        for m in re.finditer(r"\[RETRO\] task=([01]) variant=(\S+) (total: .+)", self.log):
+            rows.setdefault(m[1], {})[m[2]] = m[3]
+        for task in "01":
+            for arm in _C1B_ARMS:
+                self.assertEqual(rows[task][arm], rows[task]["r0"])
+
+    def test_no_4b_records_and_provenance_keys_are_kept(self):
+        for tag in ("R4POOL", "R4REFIT", "R4MAP", "R4PROV"):
+            self.assertNotIn(f"[{tag}]", self.log)
+        for u in range(1, 4):
+            self.assertEqual(len(self.learner._rg_bank_ids[u]), 500)
+
+
+@unittest.skipUnless(NOTEBOOK.is_file(), "the ignored notebook is not present")
+class RetroStage4CValidatorTests(unittest.TestCase):
+    """CELL 11 validator and report for C1(b), run on a four-task CPU fixture log."""
+
+    @classmethod
+    def setUpClass(cls):
+        import math
+        import hashlib
+        from collections import Counter
+        from math import ceil, floor
+        source = _notebook_cell("11").splitlines(keepends=True)
+        wp_definition = next(line for line in source if line.startswith("WP_RE"))
+        start = next(i for i, line in enumerate(source) if line.startswith("RT_RE"))
+        end = next(i for i, line in enumerate(source) if line.startswith("_rt_hdr = "))
+        cls.env = dict(re=re, json=json, math=math, hashlib=hashlib, Counter=Counter, ceil=ceil, floor=floor)
+        exec(wp_definition + "".join(source[start:end]), cls.env)
+        # steps_id = ceil(2 * 400 / 256) = 4 = ceil(900 / 256): the fixture reproduces the production relation of the step floors
+        provenance = dict(dataset="cars", seed=1993, full_config=dict(rg_n_ood=2000))
+        log, _ = _stage_run("c1b", n_tasks=4, per_class=300, bs=256,
+                            tweak=dict(rg_epochs=5, rg_pseudo_per_class=400, rg_provenance=provenance))
+        cls.log = "\n".join(line.split(":root:", 1)[-1] for line in log.splitlines())
+
+    def errors(self, log=None):
+        log = log or self.log
+        by_task = {(row[1], int(row[0])): row for row in self.env["RT_RE"].findall(log)}
+        meta, = self.env["round1_json"](log, "R1META")
+        order = meta["class_order"]
+        train_by_class = meta["train_counts"]
+        train_sizes = [sum(train_by_class[label] for label in order[i:i + 2]) for i in range(0, len(order), 2)]
+        # 4 matches the fixture's 2 classes * 400 pseudo-IDs for the step floor.
+        return self.env["stage4c_log_errors"](log, by_task, [4] * 4, train_sizes, [32] * 4, meta)
+
+    def test_arm_set_is_exact(self):
+        env = self.env
+        new = {"owgate", "twgate", "twplusgate", "ow2gate"}
+        self.assertEqual(env["stage4c_mode"](env["ROUND1_VARIANTS"] | new), "c1b")
+        for bad in (env["ROUND1_VARIANTS"], env["ROUND1_VARIANTS"] | {"owgate"}, env["ROUND1_VARIANTS"] | new | {"curgate"},
+                    env["ROUND2_VARIANTS"] | new, {"r0", "m1gate"} | new):
+            self.assertIsNone(env["stage4c_mode"](bad))
+        self.assertIsNone(env["stage4b_mode"](env["ROUND1_VARIANTS"] | new))
+        partial = "[RCFG] nb_tasks=10 variants=r0,b1gate,b1realgate,m1idgate,m1synthgate,m1gate,owgate"
+        self.assertIn("STAGE4C requires", env["retro_log_errors"](partial, [])[0][0])
+
+    def test_complete_fixture_log_validates_and_reports(self):
+        import io
+        from contextlib import redirect_stdout
+        self.assertEqual(self.errors(), [])
+        by_task = {(row[1], int(row[0])): row for row in self.env["RT_RE"].findall(self.log)}
+        names = sorted({arm for arm, _ in by_task}, key=lambda a: (a != "r0", a))
+        for flag in (True, False):
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                self.env["report_stage4c"](self.log, names, by_task, [32] * 4, verdicts=flag)
+            out = buffer.getvalue()
+            for label in ("twgate - owgate (main)", "twplusgate - owgate", "ow2gate - owgate (resampled rows + separate refit schedule)",
+                          "owgate - m1idgate (4A reproduction)", "head 0: pools equal at every stage", "ow2 rows shared with ow",
+                          "Per receiving head v", "h0:", "h2:", "exploratory"):
+                self.assertIn(label, out)
+            self.assertIn("Cars seed 1993 is descriptive", out)
+            self.assertNotIn("Go condition", out)
+
+    def test_identical_qualifying_contrasts_only_trigger_go_for_verified_cifar100_1993(self):
+        import io
+        from contextlib import redirect_stdout
+
+        reference = [[100 if true == head else 0 for head in range(10)] for true in range(10)]
+        reference[0][7] = 10
+        reference[1][0] = 5
+        ow = [row.copy() for row in reference]
+        ow[0][0], ow[0][1], ow[0][7], ow[0][8] = 80, 20, 0, 10
+        ow[1][0], ow[1][1] = 0, 105
+        ow[7][7], ow[7][8] = 90, 10
+        tw = [row.copy() for row in ow]
+        tw[0][0] += tw[0][1]
+        tw[0][1] = 0
+        matrices = dict(r0=reference, m1idgate=reference, m1gate=reference, owgate=ow,
+                        ow2gate=ow, twgate=tw, twplusgate=tw)
+        test_sizes = list(map(sum, reference))
+        counts = {(arm, stage, true): (matrix[true][true],) for arm, matrix in matrices.items()
+                  for stage in range(len(test_sizes)) for true in range(stage + 1)}
+
+        for dataset, seed, parity_ok, eligible in (("cars", 1993, True, False),
+                                                   ("cifar100", 1993, True, True),
+                                                   ("cifar100", 1993, False, False),
+                                                   ("cifar100", 1994, True, False)):
+            with self.subTest(dataset=dataset, seed=seed, parity_ok=parity_ok):
+                provenance = dict(dataset=dataset, seed=seed)
+                log = re.sub(r"\[R1META\] \{[^\n]*\}", "[R1META] " + json.dumps(dict(provenance=provenance)), self.log)
+                buffer = io.StringIO()
+                with patch.dict(self.env, stage4b_task_readout=lambda *_: (counts, None),
+                                stage4b_final_matrices=lambda *_: matrices), redirect_stdout(buffer):
+                    self.env["report_stage4c"](log, list(matrices), {}, test_sizes, verdicts=parity_ok)
+                out = buffer.getvalue()
+                # The nearest heads contribute -10 and +20, so positive parts give 20/40 exactly.
+                self.assertIn("Positive dF_v at the two nearest old heads for owgate - m1idgate: 20/40", out)
+                self.assertIn("h7:dF-10", out)
+                self.assertIn("h8:dF+20", out)
+                self.assertIn("dF(tw-ow) = -2.19% Q_old | |dF(ow2-ow)| = 0.00% Q_old", out)
+                if eligible:
+                    self.assertIn("ow reproduces the 4A pattern: yes", out)
+                    self.assertIn("Go condition for seeds 1994-1995 (evaluated on CIFAR-100): MET", out)
+                else:
+                    self.assertNotIn("ow reproduces the 4A pattern", out)
+                    self.assertNotIn("Go condition", out)
+
+    def test_ow2_overlap_must_equal_the_minimum_at_each_old_head(self):
+        self.assertEqual(self.errors(), [])
+        rows = {(r["task"], r["head"]): r for r in _records(self.log, "R4CREFIT") if r["arm"] == "ow2"}
+        self.assertEqual({key: r["shared_with_ow"] for key, r in rows.items()},
+                         {(1, 0): 400, (2, 0): 0, (2, 1): 400, (3, 0): 0, (3, 1): 0, (3, 2): 400})
+        for task, head, minimum in ((1, 0, 400), (3, 2, 400), (3, 1, 0)):
+            for value in (minimum - 1, minimum + 1, None):
+                with self.subTest(task=task, head=head, value=value):
+                    row = rows[task, head]
+                    original = "[R4CREFIT] " + json.dumps(row, sort_keys=True)
+                    mutated = "[R4CREFIT] " + json.dumps(dict(row, shared_with_ow=value), sort_keys=True)
+                    broken = self.log.replace(original, mutated)
+                    self.assertNotEqual(self.log, broken)
+                    self.assertIn(f"STAGE4C t{task} h{head} ow2 shared rows {value!r}, expected {minimum}", self.errors(broken))
+
+        # With the same eligible row count, CIFAR-100's independent zero-overlap rule still applies.
+        cifar = self.log.replace('"dataset": "cars"', '"dataset": "cifar100"')
+        self.assertIn("STAGE4C t1 h0 CIFAR-100 requires zero ow2 shared rows", self.errors(cifar))
+
+    def ow2_copies_ow(self, log):
+        rows = [json.loads(row) for row in re.findall(r"\[R4CREFIT\] (\{.+\})", log)]
+        ow = next(r for r in rows if r["arm"] == "ow" and (r["task"], r["head"]) == (1, 0))
+        ow2 = next(r for r in rows if r["arm"] == "ow2" and (r["task"], r["head"]) == (1, 0))
+        return log.replace(ow2["train_ids_sha256"], ow["train_ids_sha256"])
+
+    def test_corrupted_logs_are_rejected(self):
+        log = self.log
+
+        def edit(pattern, repl, count=1):
+            new, n = re.subn(pattern, repl, log, count=count)
+            self.assertGreaterEqual(n, 1, pattern)
+            return new
+
+        cases = {
+            "pool size": edit(r'"pool": 500', '"pool": 400'),
+            "overlap": edit(r'"id_overlap": 0', '"id_overlap": 1'),
+            "quota": edit(r'(\[R4CREFIT\] \{[^\n]*?"sources": \{)"1": 250', r'\g<1>"1": 249'),
+            "updates": edit(r'(\[R4CREFIT\] \{[^\n]*?"updates": )20', r'\g<1>21'),
+            "ow2 equals ow": self.ow2_copies_ow(log),
+            "drop refit": re.sub(r"^.*\[R4CREFIT\].*$", "", log, count=1, flags=re.M),
+            "head-0 pools": edit(r"pools_equal=1", "pools_equal=0"),
+            "round trip": edit(r"ids_match=1", "ids_match=0"),
+            "round trip tolerance": edit(r"(\[R4CRT\] task=\d head=\d source=\d n=8 rel_max=)\S+", r"\g<1>5.0e-02"),
+            "drop oracle cost": re.sub(r"^.*\[R4CORACLE\].*$", "", log, count=1, flags=re.M),
+            "4b record": log + '\n[R4POOL] {"task": 1, "head": 0}',
+            "rtask count": edit(r"(\[RTASK\] stage=3 arm=twgate true=0 correct=)(\d+)",
+                                lambda m: m[1] + str(int(m[2]) - 1) if int(m[2]) else m[1] + "1"),
+        }
+        for label, broken in cases.items():
+            with self.subTest(label):
+                self.assertTrue(self.errors(broken), label)
