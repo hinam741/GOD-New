@@ -8,6 +8,7 @@ import json
 import logging
 from time import perf_counter
 from itertools import islice, zip_longest
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -76,6 +77,18 @@ class RetroMixin:
         self._rg_c1b = self._rg_stage4c == "c1b"
         self._rg_e1 = self._rg_stage4b in ("e1", "e1e2")
         self._rg_e2 = self._rg_stage4b in ("e2", "e1e2")
+        self._rg_e2_budget = a.get("rg_e2_budget", _E2_BUDGET)
+        if "rg_e2_budget" in a and (not self._rg_e2 or type(self._rg_e2_budget) is not int
+                                    or self._rg_e2_budget not in (430, 500)):
+            raise ValueError("rg_e2_budget must be 430 or 500 and requires E2")
+        self._rg_dump_dir = None
+        if "rg_dump_dir" in a:
+            if not self._rg_on or not a["rg_dump_dir"]:
+                raise ValueError("rg_dump_dir requires RetroGOD and a destination")
+            self._rg_dump_dir = Path(a["rg_dump_dir"])
+            self._rg_dump_dir.mkdir(parents=True, exist_ok=True)
+            if any(self._rg_dump_dir.iterdir()):
+                raise FileExistsError(f"Prediction directory is not empty: {self._rg_dump_dir}")
         self._rg_prov = self._rg_e2 or self._rg_c1b
         if self._rg_e2 and not (a.get("rg_ood_bank", True) and a.get("rg_bank_per_task", 500) == _E2_BUDGET
                                 and a.get("rg_val_frac", 0.1) == 0.1):
@@ -201,9 +214,9 @@ class RetroMixin:
                 meta_extra = {}
                 if self._rg_stage4b:
                     meta_extra["stage4b"] = dict(mode=self._rg_stage4b, arms=sorted(_STAGE4B_EXTRA[self._rg_stage4b]),
-                                                 budget=_E2_BUDGET if self._rg_e2 else None,
-                                                 train=_E2_TRAIN if self._rg_e2 else None,
-                                                 holdout=_E2_HOLDOUT if self._rg_e2 else None)
+                                                 budget=self._rg_e2_budget if self._rg_e2 else None,
+                                                 train=self._rg_e2_budget * 9 // 10 if self._rg_e2 else None,
+                                                 holdout=self._rg_e2_budget // 10 if self._rg_e2 else None)
                 if self._rg_stage4c:
                     meta_extra["stage4c"] = dict(mode=self._rg_stage4c, arms=sorted(_STAGE4C_ARMS), budget=_E2_BUDGET,
                                                  train=_E2_TRAIN, holdout=_E2_HOLDOUT)
@@ -567,7 +580,8 @@ class RetroMixin:
         return {str(int(k)): int(c) for k, c in zip(keys, counts)}
 
     def _rg_e2_refits(self, j, t, consolidated):
-        """E2: hai refit khớp ngân sách 500 (450/50) cho đầu j, hoặc dùng lại object M1 (phương án chung)."""
+        """E2: hai refit khớp ngân sách E2 cho đầu j, hoặc dùng lại object M1 (phương án chung)."""
+        budget = self._rg_e2_budget
         st, cfg = self._rg_stats[j], self._rg_cfg
         cur = self._rg_bank.get(j, {}).get(t)
         if cur is None or t not in self._rg_bank_ids:
@@ -578,7 +592,7 @@ class RetroMixin:
             raise RuntimeError(f"Stage 4B bank is missing source tasks for task {t}, head {j}")
         counts = {u: len(z) for u, z in sources.items()}
         n_past, n_cur = sum(counts.values()), len(cur)
-        reason = "empty" if n_past == 0 else "short" if min(n_cur, n_past) < _E2_BUDGET else None
+        reason = "empty" if n_past == 0 else "short" if min(n_cur, n_past) < budget else None
         compared = reason is None
         sizes = [self.data_manager.get_task_size(u) for u in sources]
         classes_bank = len({int(c) for u in sources for c in self._rg_bank_labels[u].unique()})
@@ -590,14 +604,14 @@ class RetroMixin:
         if not compared:
             consolidated["cur", j] = consolidated["past", j] = consolidated["m1", j]
             return
-        quota = self._rg_past_quota(list(sources), _E2_BUDGET)
+        quota = self._rg_past_quota(list(sources), budget)
         if any(counts[u] < quota[u] for u in sources):
             raise RuntimeError(f"Stage 4B source task too small for its quota at task {t}, head {j}: {counts} {quota}")
         pools = {}
-        cur_rows = slice(0, _E2_BUDGET)
+        cur_rows = slice(0, budget)
         pools["cur"] = dict(
             z=cur[cur_rows].float(), key=self._rg_bank_ids[t][cur_rows], lab=self._rg_bank_labels[t][cur_rows],
-            lag=torch.zeros(_E2_BUDGET, dtype=torch.long), raw=cur.dtype)
+            lag=torch.zeros(budget, dtype=torch.long), raw=cur.dtype)
         pools["past"] = dict(
             z=torch.cat([sources[u][:quota[u]].float() for u in sources], 0),
             key=torch.cat([self._rg_bank_ids[u][:quota[u]] for u in sources], 0),
@@ -605,14 +619,14 @@ class RetroMixin:
             lag=torch.cat([torch.full((quota[u],), t - u, dtype=torch.long) for u in sources], 0),
             raw=next(iter(sources.values())).dtype)
         gen = self._rg_gen(t, j, tag=sum(map(ord, "e2")))
-        schedule = R.RefitSchedule.from_pool(_E2_BUDGET, cfg["val_frac"], gen)
-        if (schedule.n_train, schedule.n_holdout) != (_E2_TRAIN, _E2_HOLDOUT):
-            raise RuntimeError("Stage 4B budget split is not 450/50")
+        schedule = R.RefitSchedule.from_pool(budget, cfg["val_frac"], gen)
+        if (schedule.n_train, schedule.n_holdout) != (budget * 9 // 10, budget // 10):
+            raise RuntimeError(f"Stage 4B budget split is not 90/10 for {budget}")
         reference = None
         for arm in _STAGE4B_REFITS:
             pool = pools[arm]
-            if len(pool["z"]) != _E2_BUDGET or len(pool["key"].unique()) != _E2_BUDGET:
-                raise RuntimeError(f"Stage 4B {arm} pool is not 500 distinct samples at task {t}, head {j}")
+            if len(pool["z"]) != budget or len(pool["key"].unique()) != budget:
+                raise RuntimeError(f"Stage 4B {arm} pool is not {budget} distinct samples at task {t}, head {j}")
             train, holdout = schedule.split(pool["z"])
             train_key, holdout_key = schedule.split(pool["key"])
             overlap = int(len(set(train_key.tolist()) & set(holdout_key.tolist())))
@@ -630,7 +644,7 @@ class RetroMixin:
             per_class = torch.unique(pool["lab"], return_counts=True)[1]
             lag_train, lag_holdout = schedule.split(pool["lag"])
             logging.info("[R4REFIT] %s", json.dumps(dict(
-                task=t, head=j, arm=arm, head_age=t - j, budget=_E2_BUDGET, train=len(train), holdout=len(holdout),
+                task=t, head=j, arm=arm, head_age=t - j, budget=budget, train=len(train), holdout=len(holdout),
                 source_lags_pre=self._rg_count_by(pool["lag"]),
                 source_lags_train=self._rg_count_by(lag_train),
                 source_lags_holdout=self._rg_count_by(lag_holdout),
@@ -848,6 +862,39 @@ class RetroMixin:
             logging.info("[RFORGET] arm=%s tasks=%d all_pp=%.6f tp_pp=%.6f",
                          variant, stage, *forgetting)
 
+    def _rg_prediction_ids(self, local_ids, labels, class_count):
+        dm = self.data_manager
+        # get_dataset groups examples by incremental class, preserving original order within each class.
+        seen = np.flatnonzero(dm._test_targets < class_count)
+        ordered = seen[np.argsort(dm._test_targets[seen], kind="stable")]
+        if not np.array_equal(local_ids, np.arange(len(ordered))):
+            raise RuntimeError("Prediction loader changed the ordered test sample IDs")
+        ids = ordered
+        observed = self.test_loader.dataset
+        if (len(observed) != len(ids) or not np.array_equal(labels, dm._test_targets[ids])
+                or not np.array_equal(observed.images, dm._test_data[ids])):
+            raise RuntimeError("Prediction loader sample identities differ from the original test split")
+        return ids
+
+    def _rg_save_predictions(self, stage, ids, labels, predictions, last):
+        directory = self._rg_dump_dir
+        path = directory / f"stage_{stage}.npz"
+        with path.open("xb") as stream:
+            np.savez(stream, ids=ids, labels=labels, **predictions)
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        logging.info("[RPRED] stage=%d file=%s sha256=%s ids_sha256=%s", stage, path.name,
+                     digest, hashlib.sha256(ids.astype("<i8", copy=False).tobytes()).hexdigest())
+        if last:
+            dm = self.data_manager
+            if dm.use_path:
+                root = Path(self.args["rg_provenance"]["data_root"])
+                paths = [Path(p).relative_to(root).as_posix() for p in dm._test_data[ids]]
+            else:
+                paths = [""] * len(ids)
+            with (directory / "samples.npz").open("xb") as stream:
+                np.savez(stream, ids=ids, paths=np.asarray(paths, dtype=str), class_order=dm._class_order)
+
     def _rg_evaluate(self, t, variants, maps, calib):
         fc, bb = self._network.fc, self._network.backbone
         bounds, k = [], 0
@@ -858,8 +905,12 @@ class RetroMixin:
         task_of = np.concatenate([np.full(b - a, u) for u, (a, b) in enumerate(bounds)])
         Z = {j: [] for j in range(t + 1)}
         Y = []
+        dump = getattr(self, "_rg_dump_dir", None) is not None
+        local_ids, predictions = [], {}
         bb.eval()
-        for _, x, y in self.test_loader:
+        for indices, x, y in self.test_loader:
+            if dump:
+                local_ids.append(indices.numpy())
             x = x.to(self._device)
             for j in range(t + 1):
                 f, _ = bb(x, [j])
@@ -867,6 +918,7 @@ class RetroMixin:
             Y.append(y)
         Z = {j: torch.cat(v, 0) for j, v in Z.items()}
         Y = torch.cat(Y, 0).numpy()
+        ids = self._rg_prediction_ids(np.concatenate(local_ids), Y, k) if dump else None
         tg_task = task_of[Y]
         last = (t == self.data_manager.nb_tasks - 1)
         shared_sources = {_ROUTING_SOURCE[v] for v in variants if v in _ROUTING_SOURCE}
@@ -910,6 +962,8 @@ class RetroMixin:
             else:
                 head = S.argmax(1).numpy()
             cls_pred = np.array([bounds[head[i]][0] + int(C[i, head[i]]) for i in range(len(Y))])
+            if dump:
+                predictions[f"{v}_head"], predictions[f"{v}_prediction"] = head, cls_pred
             ok_tp = head == tg_task
             ok_all = cls_pred == Y
             chosen[v] = (head, ok_all)
@@ -966,3 +1020,5 @@ class RetroMixin:
             ok_m = chosen["m1gate"][1]
             logging.info("[R2PAIR] task=%d plattgate_only=%d m1gate_only=%d", t,
                          int((ok_p & ~ok_m).sum()), int((~ok_p & ok_m).sum()))
+        if dump:
+            self._rg_save_predictions(t, ids, Y, predictions, last)

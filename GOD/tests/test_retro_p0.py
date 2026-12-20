@@ -513,6 +513,7 @@ _SHARED_TAGS = r"\[(R1REFIT|R1CAL|RETRO|R1GATE|R1STATE|RTCM|R1MEM)\]"
 class _FixtureDS(Dataset):
     def __init__(self, feats, labels):
         self.feats, self.labels = feats, labels.numpy()
+        self.images = feats.numpy()
 
     def __len__(self):
         return len(self.feats)
@@ -563,6 +564,9 @@ def _stage_run(mode, n_tasks=3, per_class=16, variants=None, tweak=None, bs=64):
         return _FixtureDS(torch.cat([f for _, f, _ in batches]), torch.cat([y for _, _, y in batches]))
 
     learner.data_manager.get_dataset = dataset
+    learner.data_manager._test_targets = np.asarray(learner.data_manager._test_targets)
+    learner.data_manager._test_data = dataset(range(2 * n_tasks), "test").images
+    learner.data_manager.use_path = False
     no_workers = lambda ds, **kw: DataLoader(ds, **{**kw, "num_workers": 0})
     out = []
     with patch.object(learner, "_rg_loader", side_effect=loader), \
@@ -573,10 +577,13 @@ def _stage_run(mode, n_tasks=3, per_class=16, variants=None, tweak=None, bs=64):
             learner._network.eval()
             before = learner._rg_state_digest(learner._network)
             rng = torch.get_rng_state()
-            learner.test_loader = loader(range(2 * (task + 1)), "test")
+            py_rng, np_rng = random.getstate(), np.random.get_state()
+            learner.test_loader = DataLoader(dataset(range(2 * (task + 1)), "test"), batch_size=8)
             with unittest.TestCase().assertLogs(level="INFO") as captured:
                 learner._retro_after_task()
             assert torch.equal(rng, torch.get_rng_state()), "global RNG changed"
+            assert py_rng == random.getstate()
+            np.testing.assert_equal(np_rng, np.random.get_state())
             assert learner._rg_state_digest(learner._network) == before, "network state changed"
             out.extend(captured.output)
     learner._fixture_loader = loader
@@ -997,7 +1004,11 @@ class RetroStage4CLauncherTests(unittest.TestCase):
         cls.checkpoint = root / "weights.pth"
         cls.checkpoint.write_bytes(b"fake checkpoint")
         cls.fake_sha = hashlib.sha256(b"fake checkpoint").hexdigest()
-        cls.cell5, cls.cell10 = _notebook_cell("5"), _notebook_cell("10")
+        backup = NOTEBOOK.parents[1] / "backups/ipynb" / (NOTEBOOK.name + ".bak_20261219_r3export")
+        if not backup.is_file():
+            raise unittest.SkipTest("archived active 4C notebook is not present")
+        cls.cell5 = _notebook_cell("5")
+        cls.cell10 = "".join(json.loads(backup.read_bytes())["cells"][9]["source"])
         cls.cell5_globals = {"BASE_EXEC_DIR": str(cls.base)}
         with patch("builtins.print"):
             exec(cls.cell5, cls.cell5_globals)
@@ -1055,7 +1066,7 @@ class RetroStage4CLauncherTests(unittest.TestCase):
             self.assertIn("# " + text, source)
 
     def test_archived_4b_and_round3_text_are_retained_exactly(self):
-        backup = NOTEBOOK.parent / (NOTEBOOK.name + ".bak_20261219_4c")
+        backup = NOTEBOOK.parents[1] / "backups/ipynb" / (NOTEBOOK.name + ".bak_20261219_4c")
         if not backup.is_file():
             self.skipTest("pre-4C notebook backup is not present")
         original = "".join(json.loads(backup.read_text(encoding="utf-8"))["cells"][9]["source"])
@@ -1274,7 +1285,7 @@ class RetroStage4BValidatorTests(unittest.TestCase):
         import io
         import tempfile
         root = Path(__file__).resolve().parents[2]
-        old_path = NOTEBOOK.parent / (NOTEBOOK.name + ".bak_20261218_4b")
+        old_path = NOTEBOOK.parents[1] / "backups/ipynb" / (NOTEBOOK.name + ".bak_20261218_4b")
         raw = sorted((root / "hinam_log" / "New" / "18_12_26").glob("retrogod_*_round*.txt"))
         if not old_path.is_file() or len(raw) != 11:
             self.skipTest("pre-4B notebook backup or the eleven raw Round 1-3 logs are not present")
@@ -1467,6 +1478,147 @@ class RetroLogTests(unittest.TestCase):
     def test_round1_directional_errors_exclude_new_head(self):
         self.assertEqual(self.env["round1_route_counts"]([[7, 2, 3], [4, 6, 5], [1, 8, 9]]),
                          (6, 8, 9, 4, 2))
+
+
+
+class RetroExpandCoreTests(unittest.TestCase):
+    def test_budget_boundary_and_shared_split(self):
+        helper = RetroStage4BE2UnitTests()
+        for current in (429, 430):
+            learner = helper.learner(cur=current)
+            learner._rg_e2_budget = 430
+            calls, _, log = helper.run_refits(learner, 0, 3)
+            self.assertEqual(len(calls), 2 if current == 430 else 0)
+            for row in _records(log, "R4REFIT"):
+                self.assertEqual((row["budget"], row["train"], row["holdout"], row["id_overlap"]), (430, 387, 43, 0))
+            if calls:
+                self.assertIs(calls[0]["schedule"], calls[1]["schedule"])
+        expected = [[430], [215, 215], [144, 143, 143], [108, 108, 107, 107], [86]*5,
+                    [72]*4+[71]*2, [62]*3+[61]*4, [54]*6+[53]*2]
+        for k, quotas in enumerate(expected, 1):
+            self.assertEqual(list(reversed(RetroMixin._rg_past_quota(list(range(k)), 430).values())), quotas)
+
+    def test_invalid_budget_and_nonempty_destination(self):
+        import tempfile
+        learner = RetroMixin()
+        args = dict(retro=True, rg_round1=True, rg_stage4b="e1e2")
+        for budget in (429, 431, True, "430", 430.0, None):
+            learner.args = dict(args, rg_e2_budget=budget)
+            with self.assertRaisesRegex(ValueError, "rg_e2_budget"):
+                learner._retro_init()
+        learner.args = dict(args, rg_stage4b="e1", rg_e2_budget=500)
+        with self.assertRaisesRegex(ValueError, "requires E2"):
+            learner._retro_init()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "existing").touch()
+            learner.args = dict(args, rg_dump_dir=tmp)
+            with self.assertRaises(FileExistsError):
+                learner._retro_init()
+
+    def test_dump_matches_logs_rng_and_counts(self):
+        import inspect
+        import tempfile
+        evaluator = RetroMixin._rg_evaluate
+        lines, start = inspect.getsourcelines(evaluator)
+        capture_line = start + next(i for i, line in enumerate(lines) if "ok_tp = head == tg_task" in line)
+
+        def run_with_predictions(**settings):
+            outputs = {}
+            def trace(frame, event, _):
+                if event == "line" and frame.f_lineno == capture_line:
+                    local = frame.f_locals
+                    outputs[local["t"], local["v"]] = (local["head"].copy(), local["cls_pred"].copy())
+                return trace
+
+            previous = sys.gettrace()
+            sys.settrace(lambda frame, event, arg: trace if frame.f_code is evaluator.__code__ else None)
+            try:
+                log, _ = _stage_run("e1e2", n_tasks=3, per_class=220, tweak=dict(rg_e2_budget=430, **settings))
+            finally:
+                sys.settrace(previous)
+            return log, outputs
+
+        no_dump, expected = run_with_predictions()
+        with tempfile.TemporaryDirectory() as tmp:
+            dump, observed = run_with_predictions(rg_dump_dir=tmp)
+            self.assertEqual(len(expected), 27)
+            np.testing.assert_equal(expected, observed)
+            normalize = lambda log: [_strip_time(line) for line in log.splitlines() if "[RPRED]" not in line]
+            self.assertEqual(normalize(no_dump), normalize(dump))
+            with np.load(Path(tmp) / "samples.npz") as samples:
+                final_ids = samples["ids"]
+            for stage in range(3):
+                with np.load(Path(tmp) / f"stage_{stage}.npz") as data:
+                    self.assertEqual(len(set(data["ids"])), len(data["ids"]))
+                    np.testing.assert_array_equal(data["ids"], final_ids[:len(data["ids"])])
+                    for (t, arm), (head, pred) in expected.items():
+                        if t == stage:
+                            np.testing.assert_array_equal(data[f"{arm}_head"], head)
+                            np.testing.assert_array_equal(data[f"{arm}_prediction"], pred)
+                    for line in re.findall(r"\[RTASK\] stage=%d arm=(\w+) true=(\d+) correct=(\d+) routed=(\d+) n=(\d+)" % stage, dump):
+                        arm, task, correct, routed, n = line
+                        mask = data["labels"] // 2 == int(task)
+                        self.assertEqual(int(n), mask.sum())
+                        self.assertEqual(int(correct), np.sum(mask & (data[f"{arm}_prediction"] == data["labels"])))
+                        self.assertEqual(int(routed), np.sum(mask & (data[f"{arm}_head"] == int(task))))
+
+    def test_writer_rejects_same_class_swaps_for_paths_and_arrays(self):
+        for images in (np.array(["a", "b"]), np.array([[0], [1]])):
+            learner = RetroMixin()
+            labels = np.zeros(2, dtype=int)
+            learner.data_manager = SimpleNamespace(_test_targets=labels, _test_data=images)
+            class Observed:
+                def __len__(self):
+                    return len(self.images)
+            observed = Observed()
+            observed.images = images[::-1]
+            learner.test_loader = SimpleNamespace(dataset=observed)
+            with self.assertRaisesRegex(RuntimeError, "identities"):
+                learner._rg_prediction_ids(np.arange(2), labels, 1)
+            with self.assertRaisesRegex(RuntimeError, "ordered"):
+                learner._rg_prediction_ids(np.array([1, 0]), labels, 1)
+
+    def test_default_500_and_430_leave_other_arms_equal(self):
+        backup = NOTEBOOK.parents[1] / "backups/GOD/utils/retro_learner.py.bak_20261220"
+        default, _ = _stage_run("e1e2", n_tasks=3, per_class=250)
+        if backup.is_file():
+            original = {}
+            exec(compile(backup.read_bytes(), str(backup), "exec"), original)
+            with patch.dict(_stage_run.__globals__, RetroMixin=original["RetroMixin"]):
+                before, _ = _stage_run("e1e2", n_tasks=3, per_class=250)
+            self.assertEqual([_strip_time(line) for line in before.splitlines()],
+                             [_strip_time(line) for line in default.splitlines()])
+        explicit, _ = _stage_run("e1e2", n_tasks=3, per_class=250, tweak=dict(rg_e2_budget=500))
+        budget430, learner = _stage_run("e1e2", n_tasks=3, per_class=250, tweak=dict(rg_e2_budget=430))
+        self.assertEqual([_strip_time(line) for line in default.splitlines()],
+                         [_strip_time(line) for line in explicit.splitlines()])
+        exclude = ["curgate", "pastgate", "cur", "past"]
+        self.assertEqual(_shared_lines(default, exclude), _shared_lines(budget430, exclude))
+        self.assertEqual(len(learner._rg_bank_ids[2]), 500)
+
+    @unittest.skipUnless(NOTEBOOK.is_file(), "the ignored notebook is not present")
+    def test_cell11_430_requires_all_pairs_and_xr_excludes_only_e2_arms(self):
+        source = _notebook_cell("11")
+        import hashlib
+        import math
+        from collections import Counter
+        env = dict(json=json, re=re, math=math, hashlib=hashlib, Counter=Counter, ceil=math.ceil, floor=math.floor)
+        exec(source[source.index("RT_RE  ="):source.index("_rt_hdr =")], env)
+        log, _ = _stage_run("e1e2", n_tasks=10, per_class=250, bs=256,
+                            tweak=dict(rg_e2_budget=430, rg_epochs=5, rg_pseudo_per_class=200))
+        rows = {(v, int(t)): (t, v, *rest) for t, v, *rest in env["RT_RE"].findall(log)}
+        mode = "\n".join(f"[MODE] task {t+1}/10 | classes fixture | all={rows['r0', t][4]}" for t in range(10))
+        log = log + "\n" + mode
+        validate = lambda text: env["stage4b_log_errors"](text, "e1e2", rows, [2]*10, [500]*10, [32]*10, 430)
+        self.assertEqual(validate(log), [])
+        bad_budget = "\n".join(line.replace('"budget": 430', '"budget": 500') if "[R4REFIT]" in line else line
+                               for line in log.splitlines())
+        self.assertTrue(validate(bad_budget))
+        missing = "\n".join(line for line in log.splitlines() if not ('[R4REFIT]' in line and '"task": 2' in line))
+        self.assertTrue(validate(missing))
+        parity = env["stage4b_round1_parity"]
+        self.assertEqual(parity(log, log.replace("variant=curgate total:", "variant=pastgate total:", 1), xr=True), [])
+        self.assertTrue(parity(log, log.replace("variant=m1ncgate total:", "variant=pastgate total:", 1), xr=True))
 
 
 if __name__ == "__main__":

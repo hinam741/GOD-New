@@ -9,6 +9,8 @@ from pathlib import Path
 import random
 import tempfile
 import unittest
+
+import numpy as np
 from unittest.mock import patch
 
 from tools import benchmark_stage5_accuracy as bench
@@ -250,30 +252,29 @@ class Stage5Tests(unittest.TestCase):
         train, test = samples("train", 5994, 200), samples("test", 5794, 200)
         data = dict(dataset="cub", samples=train + test)
         data_sha = bench.canonical_data_sha256(data)
-        orders = [random.Random(seed).sample(range(200), 200) for seed in bench.CUB_SEEDS]
-        pins = tuple(hashlib.sha256(json.dumps(order).encode()).hexdigest() for order in orders)
+        orders = [np.random.RandomState(seed).permutation(200).tolist() for seed in bench.PRIMARY_SEEDS]
         rows = []
-        with patch.dict(bench.CLASS_ORDER_SHA256, {"cub": pins}):
-            for seed, order in zip(bench.CUB_SEEDS, orders):
-                counts = []
-                for end in range(20, 201, 20):
-                    seen = set(order[:end])
-                    counts.append(sum(row["original_class"] in seen for row in test))
-                phase = dict(dataset="cub", seed=seed, class_order=order, task_sizes=[20] * 10,
-                             stage_eval_counts=counts, eval_split="test", reportable=True,
-                             checkpoint_sha256=self.expected_digest, data_sha256=data_sha)
-                for method, category in (("M1-gate", "G+"), ("EASE", "E2")):
-                    protocol = self.check(dict(phase, phase=category, method=method), data)
-                    rows.append(bench.score_predictions(protocol, predictions_for(protocol)))
-                with self.assertRaisesRegex(ValueError, "external reporting phase"):
-                    self.check(dict(phase, phase="E1", method="EASE"), data)
-                with self.assertRaisesRegex(ValueError, "invalid seed for cub"):
-                    self.check(dict(phase, phase="E2", method="EASE", seed=1993), data)
-            summary = bench.aggregate_scores(rows)
+        for seed, order in zip(bench.PRIMARY_SEEDS, orders):
+            counts = []
+            for end in range(20, 201, 20):
+                seen = set(order[:end])
+                counts.append(sum(row["original_class"] in seen for row in test))
+            phase = dict(dataset="cub", seed=seed, class_order=order, task_sizes=[20] * 10,
+                         stage_eval_counts=counts, eval_split="test", reportable=True,
+                         checkpoint_sha256=self.expected_digest, data_sha256=data_sha)
+            for method, category in (("M1-gate", "G+"), ("EASE", "E2")):
+                protocol = self.check(dict(phase, phase=category, method=method), data)
+                rows.append(bench.score_predictions(protocol, predictions_for(protocol)))
+            with self.assertRaisesRegex(ValueError, "external reporting phase"):
+                self.check(dict(phase, phase="E1", method="EASE"), data)
+            with self.assertRaisesRegex(ValueError, "invalid seed for cub"):
+                for old_seed in (1996, 1997, 1998):
+                    self.check(dict(phase, phase="E2", method="EASE", seed=old_seed), data)
+        summary = bench.aggregate_scores(rows)
         self.assertEqual(summary["primary"], {})
         cub = summary["supplementary"]["cub"]
         self.assertEqual(cub["methods"]["EASE"]["AT"], {"mean": 100, "sample_sd": 0})
-        self.assertEqual(cub["m1_gate_minus"]["EASE"]["Abar"]["by_seed"], dict.fromkeys(bench.CUB_SEEDS, 0))
+        self.assertEqual(cub["m1_gate_minus"]["EASE"]["Abar"]["by_seed"], dict.fromkeys(bench.PRIMARY_SEEDS, 0))
 
     def test_cli_check_reads_only_explicit_inputs(self):
         phase, data = self.phase()

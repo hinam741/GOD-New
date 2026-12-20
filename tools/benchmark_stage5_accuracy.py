@@ -47,14 +47,13 @@ import statistics
 
 CHECKPOINT_SHA256 = "32aa17d6e17b43500f531d5f6dc9bc93e56ed8841b8a75682e1bb295d722405b"
 PRIMARY_SEEDS = (1993, 1994, 1995)
-CUB_SEEDS = (1996, 1997, 1998)
 DATASETS = {
     # Classes, train count, test count, classes per task, reporting seeds.
     "cifar100": (100, 50000, 10000, 10, PRIMARY_SEEDS),
     "imagenet-a": (200, 5981, 1519, 20, PRIMARY_SEEDS),
     "imagenet-r": (200, 24000, 6000, 20, PRIMARY_SEEDS),
     "cars": (196, 8144, 8041, 20, PRIMARY_SEEDS),
-    "cub": (200, 5994, 5794, 20, CUB_SEEDS),
+    "cub": (200, 5994, 5794, 20, PRIMARY_SEEDS),
 }
 CLASS_ORDER_SHA256 = {
     100: (
@@ -71,11 +70,6 @@ CLASS_ORDER_SHA256 = {
         "b113214bc61598d0222cbbd0c73ed7dadd552323c679c75f13b7759209671bef",
         "e0ebd4f8ae07f69fa2293de6f38b38ab53613118f030108e5790886f30304ad2",
         "17c035682c597c18c065b9222a3d20159bcfc352b549e58a4f0564d3f4d5567e",
-    ),
-    "cub": (
-        "b77bf0a4f62ad1f702af785757808cfca6b6e3178c15fd2648b23a29d2b2355e",
-        "13dc3dca0722ecd0c08fa773394ca99b0854a5f59b29d169a4cdd9035bb498ff",
-        "942ad617a285ea635206470ddf0e688c46d327669534ad8104a5c7c5b95db00d",
     ),
 }
 EXTERNAL_METHODS = ("SD-LoRA", "LoRA-DRS", "EASE")
@@ -142,7 +136,7 @@ def run_spec(run):
     given_sizes = run.get("task_sizes")
     require(given_sizes == sizes and all(type(size) is int for size in given_sizes),
             "task sizes do not match the dataset")
-    order_pin = CLASS_ORDER_SHA256["cub" if dataset == "cub" else classes][seeds.index(seed)]
+    order_pin = CLASS_ORDER_SHA256[classes][seeds.index(seed)]
     order = run.get("class_order")
     require(isinstance(order, list) and all(type(label) is int for label in order)
             and sorted(order) == list(range(classes)) and json_sha256(order) == order_pin,
